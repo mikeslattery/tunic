@@ -5,7 +5,7 @@ or BIOS changes.
 
 | From | To | How |
 | :-- | :-- | :-- |
-| **Windows 10/11** | Fedora, Ubuntu, Mint | Open `tunic.exe`: dual boot, erase the disk, or custom |
+| **Windows 10/11** | Linux | Open `tunic.exe`: dual boot, erase the disk, or custom |
 | **Linux** | Linux | `tunic stage` with a Linux ISO |
 | **Linux** | Windows | `tunic stage` with a Windows ISO (needs `rsync` and `wimlib-imagex`) |
 
