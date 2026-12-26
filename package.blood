@@ -8,7 +8,7 @@ Package {
     ]
     ffi: .Some { value: Ffi {
         symbols: ["tunic_fix_window_size", "tunic_enter_exe_dir", "tunic_relaunch_as_admin"]
-        common: Link { c_sources: ["window_win.c"] }
+        common: Link { c_sources: ["src/window_win.c"] }
         windows: Link { libs: ["user32", "shell32", "advapi32"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
     } }
 }
