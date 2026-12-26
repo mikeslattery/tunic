@@ -194,7 +194,7 @@ pub fn run_stage_dry(opts: StageOpts, want_mib: u64, label: str) -> bool needs {
     tunic.tool.exec_planned(Planned { program: "rsync", args: copy_args }, true)?
     std.sys.Stdio.write_out("+ wimlib-imagex split <iso-mnt>/sources/install.wim <boot-mnt>/sources/install.swm 3800 (only if needed)\n")?
     std.sys.Stdio.write_out("+ write <boot-mnt>/.tunic-swap marker\n")?
-    let efi = tunic.tool.capture_status(Planned { program: "efibootmgr", args: [] })?
+    let efi = tunic.tool.capture_status(Planned { program: "efibootmgr", args: [] }) ?? empty_output()
     for num in linux.tunic_swap_numbers(linux.parse_efibootmgr(efi.stdout)) {
         tunic.tool.exec_planned(Planned { program: "efibootmgr", args: ["-b", num.clone(), "-B"] }, true)?
     }
@@ -486,6 +486,205 @@ pub fn run_stage(args: Vec<str>) -> u8 needs { tunic.tool.Tool, std.sys.Fs, std.
     }
 }
 
+/// Parsed `cleanup` options (tunic-swap.sh cmd_cleanup flags, plus
+/// `--dry-run` which the shell version lacks).
+pub struct CleanupOpts {
+    keep_partition: bool,
+    yes: bool,
+    dry_run: bool,
+    help: bool,
+    bad: str,
+}
+
+pub fn parse_cleanup_args(args: Vec<str>) -> CleanupOpts {
+    let opts = CleanupOpts { keep_partition: false, yes: false, dry_run: false, help: false, bad: "" }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "cleanup" {
+            continue
+        } else if a == "--keep-partition" {
+            opts.keep_partition = true
+        } else if a == "-y" || a == "--yes" {
+            opts.yes = true
+        } else if a == "--dry-run" {
+            opts.dry_run = true
+        } else if a == "-h" || a == "--help" {
+            opts.help = true
+        } else if opts.bad.is_empty() {
+            opts.bad = a.clone()
+        }
+    }
+    opts
+}
+
+/// True iff the partition at `dev` carries a `.tunic-swap` marker:
+/// checked at its current mountpoint, or after mounting it
+/// read-only into `tmp` (and unmounting again) when unmounted.
+pub fn marker_ok(dev: str, tmp: str) -> bool needs { tunic.tool.Tool, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero } {
+    let mnt = tunic.tool.capture_status(Planned { program: "lsblk", args: ["-no", "MOUNTPOINTS", dev.clone()] })?
+    let tokens = mnt.stdout.split_whitespace()
+    if tokens.len() > 0 {
+        return std.sys.Fs.exists("${tokens[0]}/.tunic-swap")?
+    }
+    tunic.tool.exec_planned(Planned { program: "mount", args: ["-o", "ro", dev.clone(), tmp.clone()] }, false)?
+    let ok = std.sys.Fs.exists("${tmp}/.tunic-swap")?
+    let _ = tunic.tool.capture_status(Planned { program: "umount", args: [tmp.clone()] }) ?? empty_output()
+    ok
+}
+
+pub fn run_cleanup_dry(opts: CleanupOpts) -> bool needs { tunic.tool.Tool, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Stdio.write_out("dry run: cleanup\n")?
+    let blkid = tunic.tool.capture_status(Planned { program: "blkid", args: ["-L", "TUNIC_BOOT"] }) ?? empty_output()
+    let target = ""
+    if linux.blkid_device_of(blkid.stdout) is .Some(dev) {
+        target = dev
+    } else {
+        std.sys.Stdio.eprintln("tunic cleanup: no TUNIC_BOOT partition found; nothing to do\n")
+        return false
+    }
+    std.sys.Stdio.write_out("+ verify .tunic-swap marker on $target before deleting anything\n")?
+    let efi = tunic.tool.capture_status(Planned { program: "efibootmgr", args: [] }) ?? empty_output()
+    for num in linux.tunic_swap_numbers(linux.parse_efibootmgr(efi.stdout)) {
+        tunic.tool.exec_planned(Planned { program: "efibootmgr", args: ["-b", num.clone(), "-B"] }, true)?
+    }
+    if !opts.keep_partition {
+        tunic.tool.exec_planned(Planned { program: "parted", args: ["-s", "<disk>", "rm", "<partnum>"] }, true)?
+    }
+    tunic.tool.exec_planned(Planned { program: "sync", args: [] }, true)?
+    std.sys.Stdio.write_out("dry run: no changes made\n")?
+    true
+}
+
+/// The live cleanup flow (tunic-swap.sh cmd_cleanup), with one
+/// deliberate fix: the marker is verified and the user confirms
+/// BEFORE any NVRAM entry is deleted. The shell original deletes
+/// entries first and only then checks the marker.
+pub fn cleanup_live(opts: CleanupOpts) -> u8 needs { tunic.tool.Tool, std.sys.Fs, std.sys.Stdio } {
+    let tmp = ""
+    try {
+        if tunic.tool.capture(Planned { program: "id", args: ["-u"] })?.trim() != "0" {
+            std.sys.Stdio.eprintln("tunic cleanup: must run as root\n")
+            return 1
+        }
+        if !std.sys.Fs.exists("/sys/firmware/efi")? {
+            std.sys.Stdio.eprintln("tunic cleanup: UEFI boot not detected\n")
+            return 1
+        }
+        for tool_name in ["efibootmgr", "blkid", "lsblk"] {
+            let probe = tunic.tool.capture_status(Planned { program: "which", args: [tool_name.clone()] })?
+            let ok = match probe.status {
+                .Code { code: 0 } => true
+                _ => false
+            }
+            if !ok {
+                std.sys.Stdio.eprintln("tunic cleanup: required tool not found: $tool_name\n")
+                return 1
+            }
+        }
+        if !opts.keep_partition {
+            let probe = tunic.tool.capture_status(Planned { program: "which", args: ["parted"] })?
+            let ok = match probe.status {
+                .Code { code: 0 } => true
+                _ => false
+            }
+            if !ok {
+                std.sys.Stdio.eprintln("tunic cleanup: required tool not found: parted\n")
+                return 1
+            }
+        }
+        let blkid = tunic.tool.capture_status(Planned { program: "blkid", args: ["-L", "TUNIC_BOOT"] })?
+        let target = ""
+        if linux.blkid_device_of(blkid.stdout) is .Some(dev) {
+            target = dev
+        } else {
+            std.sys.Stdio.eprintln("tunic cleanup: no TUNIC_BOOT partition found; nothing to do\n")
+            return 0
+        }
+        let mnt = tunic.tool.capture_status(Planned { program: "lsblk", args: ["-no", "MOUNTPOINTS", target.clone()] })?
+        if stage.protected_mountpoint(mnt.stdout) {
+            std.sys.Stdio.eprintln("tunic cleanup: $target is mounted at a protected mountpoint, refusing\n")
+            return 1
+        }
+        tmp = tunic.tool.capture(Planned { program: "mktemp", args: ["-d", "/tmp/tunic-cleanup.XXXXXX"] })?.trim().clone()
+        if !marker_ok(target, tmp)? {
+            std.sys.Stdio.eprintln("tunic cleanup: no .tunic-swap marker on $target; refusing to delete anything\n")
+            let _ = tunic.tool.capture_status(Planned { program: "rmdir", args: [tmp.clone()] }) ?? empty_output()
+            return 1
+        }
+        let _ = tunic.tool.capture_status(Planned { program: "rmdir", args: [tmp.clone()] }) ?? empty_output()
+        tmp = ""
+        let partnum = checks.parse_gb(tunic.tool.capture(Planned { program: "lsblk", args: ["-no", "PARTNUM", target.clone()] })?) ?? 0
+        if !opts.keep_partition && partnum == 0 {
+            std.sys.Stdio.eprintln("tunic cleanup: could not determine partition number for $target\n")
+            return 1
+        }
+        let pk = tunic.tool.capture(Planned { program: "lsblk", args: ["-no", "PKNAME", target.clone()] })?.trim().clone()
+        if !opts.yes {
+            let keep_text = if opts.keep_partition { " (keeping the partition)" } else { "" }
+            if !prompt_yes("Delete Tunic Swap boot entries$keep_text for $target?")? {
+                std.sys.Stdio.eprintln("tunic cleanup: aborted\n")
+                return 1
+            }
+        }
+        let efi = tunic.tool.capture_status(Planned { program: "efibootmgr", args: [] })?
+        for num in linux.tunic_swap_numbers(linux.parse_efibootmgr(efi.stdout)) {
+            tunic.tool.exec_planned(Planned { program: "efibootmgr", args: ["-b", num.clone(), "-B"] }, false)?
+        }
+        if opts.keep_partition {
+            std.sys.Stdio.write_out("cleanup: boot entries deleted; partition $target kept\n")?
+            return 0
+        }
+        let mounts = tunic.tool.capture_status(Planned { program: "lsblk", args: ["-no", "MOUNTPOINTS", target.clone()] })?
+        if !mounts.stdout.trim().is_empty() {
+            tunic.tool.exec_planned(Planned { program: "umount", args: [target.clone()] }, false)?
+        }
+        tunic.tool.exec_planned(Planned { program: "parted", args: ["-s", "/dev/$pk", "rm", "${partnum}"] }, false)?
+        let _ = tunic.tool.capture_status(Planned { program: "partprobe", args: ["/dev/$pk"] }) ?? empty_output()
+        tunic.tool.exec_planned(Planned { program: "sync", args: [] }, false)?
+        std.sys.Stdio.write_out("cleanup: removed $target and its boot entries\n")?
+        0
+    } catch {
+        std.sys.IoError { path, kind } => {
+            cleanup_mounts(tmp, "")
+            std.sys.Stdio.eprintln("tunic cleanup: i/o error ($kind)\n")
+            1
+        },
+        std.sys.Nonzero { output } => {
+            cleanup_mounts(tmp, "")
+            std.sys.Stdio.eprintln("tunic cleanup: command failed: ${output.stderr}\n")
+            1
+        },
+    }
+}
+
+/// `cleanup`: remove Tunic Swap boot entries and the staging
+/// partition, after verifying the staging marker.
+pub fn run_cleanup(args: Vec<str>) -> u8 needs { tunic.tool.Tool, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let opts = parse_cleanup_args(args)
+        if opts.help {
+            std.sys.Stdio.write_out(usage())?
+            return 0
+        }
+        if !opts.bad.is_empty() {
+            std.sys.Stdio.eprintln("tunic cleanup: unexpected argument '${opts.bad}'\n")
+            return 2
+        }
+        if opts.dry_run {
+            if run_cleanup_dry(opts)? {
+                return 0
+            }
+            return 1
+        }
+        cleanup_live(opts)
+    } catch {
+        std.sys.IoError { .. } => 1,
+        std.sys.Nonzero { .. } => 1,
+    }
+}
+
 /// `list-space`: GPT disks from lsblk, then each disk's free gaps
 /// from parted (tunic-swap.sh cmd_list_space).
 pub fn run_list_space() needs { tunic.tool.Tool, std.sys.Stdio } fails { std.sys.IoError } {
@@ -539,7 +738,7 @@ pub fn run_inspect(root: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sy
 }
 
 pub fn usage() -> str {
-    "tunic - install Linux without USB (Blood rewrite, in progress)\n\nusage: tunic <command>\n\n  plan           print the planned Windows install commands (dry run)\n  list-space     Linux: show GPT disks and free space\n  stage <iso>    Linux: stage an ISO on a TUNIC_BOOT partition\n  status         show staging partition and boot entries\n  inspect <dir>  classify a mounted or extracted ISO tree\n  cleanup        remove staging partition and boot entries (not ported yet)\n  uninstall      Windows: undo BCD entry and staging (not ported yet)\n  version        print version\n  help           show this text\n"
+    "tunic - install Linux without USB (Blood rewrite, in progress)\n\nusage: tunic <command>\n\n  plan           print the planned Windows install commands (dry run)\n  list-space     Linux: show GPT disks and free space\n  stage <iso>    Linux: stage an ISO on a TUNIC_BOOT partition\n  status         show staging partition and boot entries\n  inspect <dir>  classify a mounted or extracted ISO tree\n  cleanup        remove staging partition and boot entries\n  uninstall      Windows: undo BCD entry and staging (not ported yet)\n  version        print version\n  help           show this text\n"
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, tunic.tool.Tool } {
@@ -573,7 +772,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, tunic.tool.T
             }
         } else if cmd == "stage" || cmd.ends_with(".iso") {
             run_stage(args.clone())
-        } else if cmd == "cleanup" || cmd == "uninstall" {
+        } else if cmd == "cleanup" {
+            run_cleanup(args.clone())
+        } else if cmd == "uninstall" {
             std.sys.Stdio.eprintln("tunic: '$cmd' is not ported yet; try 'tunic plan'\n")
             1
         } else {
@@ -643,6 +844,18 @@ test "stage dry run prints the plan and changes nothing" {
         assert out.contains("mkpart")
         assert out.contains("--create")
         assert out.contains("efibootmgr -b 0002 -B")
+        assert out.ends_with("dry run: no changes made\n")
+    }
+}
+
+test "cleanup dry run prints entry and partition removal through the fake" {
+    provide { std.sys.MemFs, tunic.tool.Tool.Fake, std.sys.Stdio.Capture } {
+        let code = run_cleanup(["cleanup", "--dry-run"])
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("verify .tunic-swap marker")
+        assert out.contains("efibootmgr -b 0002 -B")
+        assert out.contains("parted -s <disk> rm <partnum>")
         assert out.ends_with("dry run: no changes made\n")
     }
 }
