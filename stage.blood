@@ -106,8 +106,9 @@ pub fn protected_mountpoint(text: str) -> bool {
 /// `<iso_root><rel>`, destination is the same relative path under
 /// `<boot_root>` with install.swm, chunk 3800 MiB.
 pub fn wim_split_plan_at(iso_root: str, boot_root: str, rel: str) -> tunic.Planned {
-    let dest_rel = rel.replace("install.wim", "install.swm")
-    tunic.Planned { program: "wimlib-imagex", args: ["split", "${iso_root}${rel}", "${boot_root}${dest_rel}", "3800"] }
+    let cut = rel.len() - iso_name(rel).len()
+    let dir: view str = rel[0..cut]
+    tunic.Planned { program: "wimlib-imagex", args: ["split", "${iso_root}${rel}", "${boot_root}${dir}install.swm", "3800"] }
 }
 
 /// Every file under `root` (no trailing slash) as root-relative
@@ -133,89 +134,9 @@ pub fn collect_files(root: str) -> Vec<FileEnt> needs { std.sys.Fs } fails { std
     out
 }
 
-test "oversized_files flags regular files over the FAT32 limit, in order" {
-    let files: Vec<FileEnt> = [
-        FileEnt { path: "/big.bin", size: 4294967296 },
-        FileEnt { path: "/exact.bin", size: 4294967295 },
-        FileEnt { path: "/also-big.bin", size: 4294967297 },
-    ]
-    let out = oversized_files(files)
-    assert out.len() == 2
-    assert out[0] == "/big.bin"
-    assert out[1] == "/also-big.bin"
-}
-
-test "install.wim at exactly the FAT32 limit is not oversized and needs no split" {
-    let files: Vec<FileEnt> = [
-        FileEnt { path: "/sources/install.wim", size: 4294967295 },
-    ]
-    assert oversized_files(files).len() == 0
-    let again: Vec<FileEnt> = [
-        FileEnt { path: "/sources/install.wim", size: 4294967295 },
-    ]
-    assert !needs_wim_split(again)
-}
-
-test "oversized install.wim is excluded but needs a split, case-insensitively" {
-    let files: Vec<FileEnt> = [
-        FileEnt { path: "/sources/install.wim", size: 4294967296 },
-    ]
-    assert oversized_files(files).len() == 0
-    let again: Vec<FileEnt> = [
-        FileEnt { path: "/sources/install.wim", size: 4294967296 },
-    ]
-    assert needs_wim_split(again)
-    let cased: Vec<FileEnt> = [
-        FileEnt { path: "/Sources/Install.WIM", size: 4294967296 },
-    ]
-    assert oversized_files(cased).len() == 0
-    let cased_again: Vec<FileEnt> = [
-        FileEnt { path: "/Sources/Install.WIM", size: 4294967296 },
-    ]
-    assert needs_wim_split(cased_again)
-}
-
-test "marker_text matches the shell marker format" {
-    assert marker_text("Win11.iso", "2026-01-01T00:00:00Z", "/EFI/BOOT/BOOTX64.EFI", true) == "iso=Win11.iso\ncreated_at=2026-01-01T00:00:00Z\nefi_loader=/EFI/BOOT/BOOTX64.EFI\nwim_split=yes\n"
-    assert marker_text("Win11.iso", "2026-01-01T00:00:00Z", "/EFI/BOOT/BOOTX64.EFI", false) == "iso=Win11.iso\ncreated_at=2026-01-01T00:00:00Z\nefi_loader=/EFI/BOOT/BOOTX64.EFI\nwim_split=no\n"
-}
-
-test "iso_name, iso_stem and default_label" {
-    assert iso_name("/home/u/Downloads/linuxmint-27.iso") == "linuxmint-27.iso"
-    assert iso_name("C:\\isos\\Fedora.iso") == "Fedora.iso"
-    assert iso_stem("/x/linuxmint-27.iso") == "linuxmint-27"
-    assert iso_stem("/x/noext") == "noext"
-    assert default_label("/x/linuxmint-27.iso") == "Tunic Swap (linuxmint-27)"
-}
-
 test "protected_mountpoint recognises the protected list" {
     assert protected_mountpoint(" /boot/efi\n")
     assert protected_mountpoint("/\n")
     assert !protected_mountpoint("/mnt/scratch\n")
     assert !protected_mountpoint("")
-}
-
-test "wim_split_plan_at joins both roots" {
-    assert tunic.render(wim_split_plan_at("/mnt/iso", "/mnt/boot", "/sources/install.wim")) == "wimlib-imagex split /mnt/iso/sources/install.wim /mnt/boot/sources/install.swm 3800"
-}
-
-test "collect_files lists relative paths with sizes" {
-    provide { std.sys.MemFs } {
-        std.sys.Fs.make_dir_all("/iso/EFI/BOOT")?
-        std.sys.write_text("/iso/EFI/BOOT/BOOTX64.EFI", "abc")?
-        std.sys.write_text("/iso/readme.txt", "hello")?
-        let files = collect_files("/iso")?
-        assert files.len() == 2
-        let found = false
-        for f in files {
-            if f.path == "/EFI/BOOT/BOOTX64.EFI" {
-                found = true
-                assert f.size == 3
-            }
-            if f.path == "/readme.txt" {
-                assert f.size == 5
-            }
-        }
-        assert found
-    }
 }

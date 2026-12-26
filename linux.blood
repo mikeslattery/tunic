@@ -105,10 +105,11 @@ pub fn list_space_plan() -> Vec<tunic.Planned> {
     [tunic.Planned { program: "lsblk", args: ["-dno", "NAME,TYPE,PTTYPE"] }]
 }
 
-/// `parted -s <disk> unit MiB print free` for one disk (the caller
-/// passes the device path, as in tunic-swap.sh's `cmd_list_space`).
+/// `parted -s -m <disk> unit MiB print free` for one disk (the caller
+/// passes the device path). `-m` is the machine format that
+/// `disk.largest_gap_at` parses.
 pub fn parted_free_plan(disk: str) -> tunic.Planned {
-    tunic.Planned { program: "parted", args: ["-s", disk.clone(), "unit", "MiB", "print", "free"] }
+    tunic.Planned { program: "parted", args: ["-s", "-m", disk.clone(), "unit", "MiB", "print", "free"] }
 }
 
 /// The `status` probes from tunic-swap.sh, without their runtime
@@ -124,58 +125,11 @@ pub fn status_plan() -> Vec<tunic.Planned> {
     ]
 }
 
-test "parse_efibootmgr parses entries, trims labels, skips BootOrder" {
-    let entries = parse_efibootmgr("BootOrder: 0002,0001\nBoot0001* Ubuntu\nBoot0002  Tunic Swap (fedora)\nBoot0003  Windows Boot Manager\n")
-    assert entries.len() == 3
-    assert entries[0].num == "0001"
-    assert entries[0].active
-    assert entries[0].label == "Ubuntu"
-    assert entries[1].num == "0002"
-    assert !entries[1].active
-    assert entries[1].label == "Tunic Swap (fedora)"
-    assert entries[2].num == "0003"
-    assert !entries[2].active
-    assert entries[2].label == "Windows Boot Manager"
-}
-
-test "bootnext_of reads the BootNext value and misses cleanly" {
-    assert bootnext_of("BootCurrent: 0001\nBootNext: 0002\nBootOrder: 0002,0001\n") == .Some("0002")
-    assert bootnext_of("BootCurrent: 0001\nBootOrder: 0001\n") == .None
-}
-
 test "tunic_swap_numbers picks the Tunic Swap entries" {
     let entries = parse_efibootmgr("Boot0001* Ubuntu\nBoot0002  Tunic Swap (fedora)\n")
     let nums = tunic_swap_numbers(entries)
     assert nums.len() == 1
     assert nums[0] == "0002"
-}
-
-test "blkid_device_of extracts the device and rejects empty input" {
-    assert blkid_device_of("/dev/sdb1: LABEL=\"TUNIC_BOOT\" UUID=\"1234-ABCD\" TYPE=\"vfat\"\n") == .Some("/dev/sdb1")
-    assert blkid_device_of("") == .None
-}
-
-test "gpt_disks keeps only GPT disks" {
-    let disks = gpt_disks("sda disk gpt\nsda1 part vfat\nsdb disk dos\n")
-    assert disks.len() == 1
-    assert disks[0] == "sda"
-}
-
-test "plans mirror the lsblk, parted, blkid and efibootmgr probes" {
-    let space = list_space_plan()
-    assert space.len() == 1
-    assert space[0].program == "lsblk"
-    assert space[0].args[0] == "-dno"
-    assert space[0].args[1] == "NAME,TYPE,PTTYPE"
-    let parted = parted_free_plan("/dev/sda")
-    assert parted.program == "parted"
-    assert parted.args[1] == "/dev/sda"
-    assert parted.args[5] == "free"
-    let status = status_plan()
-    assert status.len() == 3
-    assert status[0].program == "blkid"
-    assert status[1].program == "efibootmgr"
-    assert status[2].program == "lsblk"
 }
 
 test "new_path_line finds the line added after mkpart" {

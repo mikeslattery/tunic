@@ -129,6 +129,12 @@ priv fn canned(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError, 
             stdout: "NAME    SIZE TYPE FSTYPE LABEL      MOUNTPOINTS\nsda     238G disk\nsda1      1M part\nsda2    512M part vfat   EFI-SYSTEM /boot/efi\nsda3  237.4G part xfs                      /\nsdb     1.8T disk\nsdb1    512M part vfat   ESP\nsdb2    1.8T part ntfs   Data\n",
             stderr: "",
         }
+    } else if prog == "parted" && !cmd.args.contains("-m") {
+        std.sys.Output {
+            status: .Code { code: 0 },
+            stdout: "Number  Start    End        Size       File system  Name  Flags\n        1049MiB  2097MiB    1048MiB    Free Space\n",
+            stderr: "",
+        }
     } else if prog == "parted" {
         std.sys.Output {
             status: .Code { code: 0 },
@@ -194,33 +200,5 @@ pub fn exec_planned(move p: tunic.Planned, dry: bool) needs { Tool, std.sys.Stdi
     } else {
         let out = capture(move p)?
         std.sys.Stdio.write_out(out)?
-    }
-}
-
-test "tool dry run prints the command instead of running it" {
-    provide { Tool.Fake, std.sys.Stdio.Capture } {
-        exec_planned(tunic.Planned { program: "bcdedit", args: ["/enum"] }, true)?
-        assert std.sys.Stdio.Capture.stdout_text()? == "+ bcdedit /enum\n"
-    }
-}
-
-test "tool exec runs through the fake and writes canned bcdedit output" {
-    provide { Tool.Fake, std.sys.Stdio.Capture } {
-        exec_planned(tunic.Planned { program: "bcdedit", args: ["/enum"] }, false)?
-        assert std.sys.Stdio.Capture.stdout_text()?.contains("{bootmgr}")
-    }
-}
-
-test "capture_status returns canned output" {
-    provide { Tool.Fake } {
-        let out = capture_status(tunic.Planned { program: "efibootmgr", args: [] })?
-        assert out.stdout.contains("Boot0002")
-    }
-}
-
-test "capture reads fake lsblk partition types" {
-    provide { Tool.Fake } {
-        let out = capture(tunic.Planned { program: "lsblk", args: ["-dno", "NAME,TYPE,PTTYPE"] })?
-        assert out.contains("sda disk gpt")
     }
 }

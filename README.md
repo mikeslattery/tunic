@@ -24,13 +24,16 @@ Commands: no arguments opens the GUI. `install --iso <path> [--mode dual|full|cu
 `list-space`, `status`, `cleanup [--keep-partition] [--dry-run]`, plus
 `inspect <mounted-iso-dir>`, `version`, `help`.
 
+The Linux installer asks for the user account itself; pass `--user` and `--password`
+together to pre-fill it for unattended installs.
+
 Known deviations from the legacy scripts: local ISOs only (the downloadable
 catalogue is not ported yet); timezone falls back to `Etc/UTC` (the CLDR
-Windows→IANA mapping is not ported yet); `--yes` never auto-reboots; elevation must
-be started from an elevated prompt (no self-relaunch yet); `cleanup` verifies the
+Windows→IANA mapping is not ported yet); `--yes` never auto-reboots; the GUI
+asks for administrator rights on startup, but CLI installs need an elevated prompt; `cleanup` verifies the
 staging marker before deleting anything (the shell script deleted NVRAM entries
 first); the GUI Install button asks for a second confirming click. The live
-partition/boot flows are covered by unit tests and dry-run plans, not yet by
+partition/boot flows are only checked by a few safety tests and dry-run plans, not by
 destructive hardware runs — test on a VM or a backed-up machine first.
 
 ![Alt text](https://i.imgur.com/VOhRiGh.png) <!-- primary form -->
@@ -69,33 +72,33 @@ See the [TODO](doc/TODO.md) for ideas for future versions.
 4. Tunic shrinks `C:` (if needed), creates a temporary FAT32 `TUNIC_BOOT` partition, extracts the Fedora ISO there, installs Fedora's signed UEFI Secure Boot shim + GRUB config, adds a `Tunic Fedora Installer` boot entry, and reboots into Fedora 45.
 5. After Fedora installation completes, you can run `.\tunic.ps1 uninstall` (or click **Cleanup / Uninstall**) from Windows to remove the temporary `TUNIC_BOOT` partition and Tunic boot entry.
 
-### Linux-to-Linux Distro Swapping (`tunic-swap.sh`)
+### Swapping from Linux (`tunic stage`)
 
-To hop from your current Linux distro to another distro without a USB drive (UEFI/GPT):
+To hop from your current Linux distro to another distro, or to Windows, without a USB drive (UEFI/GPT):
 
 1. Check available unallocated GPT free space (or identify an existing scratch partition):
    ```bash
-   sudo ./tunic-swap.sh list-space
+   sudo ./tunic list-space
    ```
-2. Stage any UEFI-bootable Linux ISO onto a temporary FAT32 `TUNIC_BOOT` partition and set a one-time `efibootmgr` `BootNext` entry:
+2. Stage a UEFI-bootable Linux or Windows ISO onto a temporary FAT32 `TUNIC_BOOT` partition and set a one-time `efibootmgr` `BootNext` entry:
    ```bash
    # Create a new temporary partition in free space on /dev/nvme0n1:
-   sudo ./tunic-swap.sh stage ~/Downloads/distro.iso --create-on /dev/nvme0n1
+   sudo ./tunic stage ~/Downloads/distro.iso --create-on /dev/nvme0n1
 
    # Or reuse/format an existing partition:
-   sudo ./tunic-swap.sh stage ~/Downloads/distro.iso --partition /dev/nvme0n1p5
+   sudo ./tunic stage ~/Downloads/distro.iso --partition /dev/nvme0n1p5
 
    # Or preview actions without making changes:
-   ./tunic-swap.sh stage ~/Downloads/distro.iso --create-on /dev/nvme0n1 --dry-run
+   ./tunic stage ~/Downloads/distro.iso --create-on /dev/nvme0n1 --dry-run
    ```
 3. Reboot when prompted (because `BootNext` is used, cancelling the installer returns to your current distro).
 4. Inspect or clean up afterwards:
    ```bash
-   sudo ./tunic-swap.sh status
-   sudo ./tunic-swap.sh cleanup
+   sudo ./tunic status
+   sudo ./tunic cleanup
    ```
 
-> **Note:** `tunic-swap.sh` does not shrink live mounted partitions. For Windows 10/11 ISOs where `sources/install.wim` exceeds FAT32's 4 GiB limit, it automatically splits `install.wim` into `install.swm` chunks using `wimlib-imagex` (install `wimlib-utils` / `wimtools` / `wimlib` if needed). Other single files > 4 GiB are rejected.
+> **Note:** `tunic stage` does not shrink live mounted partitions. For Windows 10/11 ISOs where `sources/install.wim` exceeds FAT32's 4 GiB limit, it automatically splits `install.wim` into `install.swm` chunks using `wimlib-imagex` (needs `rsync` too; install `wimlib-utils` / `wimtools` / `wimlib` if needed). Other single files > 4 GiB are rejected.
 
 ### Limitations
 

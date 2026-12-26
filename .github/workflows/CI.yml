@@ -48,7 +48,9 @@ jobs:
       - name: Blood check, test, build
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           blood --version
+          blood pkg fetch
           blood check
           blood test
           blood build
@@ -84,6 +86,7 @@ jobs:
       - name: Blood check, test, build
         run: |
           blood --version
+          blood pkg fetch
           blood check
           blood test
           blood build

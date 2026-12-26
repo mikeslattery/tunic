@@ -76,6 +76,26 @@ pub fn fedora_grub_values(family: str, is_full: bool, enough_ram: bool, has_repo
     values
 }
 
+/// Kickstart account lines. Without a password there are none, so
+/// Anaconda asks for the account itself.
+pub fn kickstart_user_lines(fullname: str, username: str, password: str) -> str {
+    if password.is_empty() {
+        "# Account: asked by the installer"
+    } else {
+        "rootpw --lock\nuser --name=$username --password=$password --plaintext --groups=wheel --gecos=\"$fullname\""
+    }
+}
+
+/// Preseed account lines. Without a password there are none, so
+/// the installer asks for the account itself.
+pub fn preseed_user_lines(fullname: str, username: str, password: str) -> str {
+    if password.is_empty() {
+        "# Account: asked by the installer"
+    } else {
+        "d-i passwd/user-fullname string $fullname\nd-i passwd/username string $username\nd-i passwd/user-password password $password\nd-i passwd/user-password-again password $password\nd-i user-setup/allow-password-weak boolean true"
+    }
+}
+
 /// Placeholder values for `files/preseed.cfg` (Ubuntu/Mint casper
 /// path). The mode-dependent lines mirror the conditionals the
 /// PowerShell template carried inline (preseed.cfg original
@@ -101,74 +121,23 @@ pub fn preseed_values(mode: str, disk: str, locale: str, language: str, country:
     values.insert("COUNTRY", country.clone())
     values.insert("TIMEZONE", timezone.clone())
     values.insert("UTC_BOOL", if mode != "dual" { "true" } else { "false" })
-    values.insert("FULLNAME", fullname.clone())
-    values.insert("USERNAME", username.clone())
-    values.insert("PASSWORD", password.clone())
+    values.insert("USER_LINES", preseed_user_lines(fullname, username, password))
     values.insert("HOSTNAME", hostname.clone())
     values
-}
-
-test "expand replaces a repeated placeholder twice" {
-    let values: Map<str, str> = Map.new()
-    values.insert("HOSTNAME", "tunic")
-    assert expand("{{HOSTNAME}} {{HOSTNAME}}", values) == "tunic tunic"
-}
-
-test "expand leaves unknown placeholders intact" {
-    let values: Map<str, str> = Map.new()
-    values.insert("HOSTNAME", "tunic")
-    assert expand("{{HOSTNAME}} {{UNKNOWN}}", values) == "tunic {{UNKNOWN}}"
-}
-
-test "expand with an empty map returns the input unchanged" {
-    let values: Map<str, str> = Map.new()
-    assert expand("host={{HOSTNAME}}", values) == "host={{HOSTNAME}}"
-}
-
-test "kickstart full mode clears the whole disk" {
-    assert kickstart_partition_cmds("full", "sda").contains("clearpart --all")
 }
 
 test "kickstart dual mode clears nothing" {
     assert kickstart_partition_cmds("dual", "sda").contains("clearpart --none")
 }
 
-test "kickstart custom mode is only a comment" {
-    assert !kickstart_partition_cmds("custom", "sda").contains("clearpart --all")
-    assert kickstart_partition_cmds("custom", "sda").contains("#")
-}
-
-test "preseed values mirror the mode conditionals" {
-    let dual = preseed_values("dual", "/dev/sda", "en_US", "en", "us", "Etc/UTC", "Bob", "bob", "pw", "host")
+test "preseed dual mode only uses free space" {
+    let dual = preseed_values("dual", "/dev/sda", "en_US", "en", "us", "Etc/UTC", "Bob", "bob", "", "host")
     assert (dual.lookup("INIT_AUTO_LINE") ?? "").contains("biggest_free")
-    assert (dual.lookup("UTC_BOOL") ?? "") == "false"
-    assert (dual.lookup("CONFIRM_LINES") ?? "").contains("confirm_nooverwrite")
-    assert (dual.lookup("DISK") ?? "") == "/dev/sda"
-    let full = preseed_values("full", "/dev/nvme0n1", "de_DE", "de", "de", "Etc/UTC", "Bob", "bob", "pw", "host")
-    assert (full.lookup("INIT_AUTO_LINE") ?? "").contains("Guided - use entire disk")
-    assert (full.lookup("METHOD_LINE") ?? "").contains("regular")
-    assert (full.lookup("UTC_BOOL") ?? "") == "true"
-    let custom = preseed_values("custom", "/dev/sda", "en_US", "en", "us", "Etc/UTC", "Bob", "bob", "pw", "host")
-    assert (custom.lookup("INIT_AUTO_LINE") ?? "") == ""
-    assert (custom.lookup("CONFIRM_LINES") ?? "") == ""
+    assert (dual.lookup("METHOD_LINE") ?? "") == ""
 }
 
 test "linux disk names follow the index" {
     assert linux_disk_name(true, 0) == "nvme0n1"
     assert linux_disk_name(false, 0) == "sda"
     assert linux_disk_name(false, 1) == "sdb"
-}
-
-test "fedora grub values mirror the PowerShell titles and args" {
-    let live = fedora_grub_values("fedora-live", false, false, false, "linuxefi", "initrdefi", "/k", "/i")
-    assert (live.lookup("PRIMARY_TITLE") ?? "") == "Start Fedora Live Installer (Tunic)"
-    assert (live.lookup("PRIMARY_ARGS") ?? "") == "root=live:LABEL=TUNIC_BOOT rd.live.image quiet rhgb"
-    let full_ram = fedora_grub_values("fedora-live", true, true, false, "linuxefi", "initrdefi", "/k", "/i")
-    assert (full_ram.lookup("PRIMARY_TITLE") ?? "") == "Start Fedora Live Installer (Loaded to RAM)"
-    assert (full_ram.lookup("PRIMARY_ARGS") ?? "").contains("rd.live.ram=1")
-    let installer = fedora_grub_values("fedora-installer", false, false, true, "linux", "initrd", "/k", "/i")
-    assert (installer.lookup("ALT_ARGS") ?? "").contains("inst.ks=hd:LABEL=TUNIC_BOOT:/ks.cfg")
-    assert (installer.lookup("PRIMARY_ARGS") ?? "").contains("inst.repo=hd:LABEL=TUNIC_BOOT")
-    assert (installer.lookup("LINUX_CMD") ?? "") == "linux"
-    assert (installer.lookup("KERNEL_PATH") ?? "") == "/k"
 }

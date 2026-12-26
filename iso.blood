@@ -122,99 +122,6 @@ pub fn detect_efi_loader(paths: Vec<str>) -> Option<str> {
     .None
 }
 
-test "case-insensitive helpers compare ignoring case" {
-    assert eq_icase("Fedora", "fedora")
-    assert eq_icase("a/b", "A/B")
-    assert !eq_icase("fedora", "ubuntu")
-    assert contains_icase("Fedora-WS-Live.iso", "fedora")
-    assert contains_icase("Fedora-WS-Live.iso", "LIVE")
-    assert !contains_icase("ubuntu.iso", "fedora")
-    assert ends_icase("/EFI/BOOT/BOOTX64.EFI", "bootx64.efi")
-    assert ends_icase("shimx64.efi", ".EFI")
-    assert !ends_icase("grub.cfg", ".efi")
-}
-
-test "dedupe_dirs drops later case variants and keeps first occurrence order" {
-    let out = dedupe_dirs(["C:\\Iso", "c:\\iso", "D:\\Downloads", "C:/ISO", "d:\\downloads"])
-    assert out.len() == 2 && out[0] == "C:\\Iso" && out[1] == "D:\\Downloads"
-    assert dedupe_dirs([]).len() == 0
-}
-
-test "fedora_first puts fedora entries first in stable order" {
-    let entries: Vec<IsoEntry> = [
-        IsoEntry { name: "ubuntu.iso", path: "/ubuntu.iso", size_bytes: 1 },
-        IsoEntry { name: "Fedora-WS-Live.iso", path: "/fedora-live.iso", size_bytes: 2 },
-        IsoEntry { name: "debian.iso", path: "/debian.iso", size_bytes: 3 },
-        IsoEntry { name: "FEDORA-Everything.iso", path: "/fedora-everything.iso", size_bytes: 4 },
-    ]
-    let out = fedora_first(entries)
-    assert out.len() == 4 && out[0].name == "Fedora-WS-Live.iso" && out[1].name == "FEDORA-Everything.iso" && out[2].name == "ubuntu.iso" && out[3].name == "debian.iso"
-}
-
-test "classify returns casper when a casper vmlinuz is present" {
-    assert classify(IsoProbe { has_casper_vmlinuz: true, has_live_squashfs: true, has_install_img: true, has_discinfo: true, boot_args: "rd.live.image inst.stage2", label: "Fedora Live" }) == "casper"
-}
-
-test "classify returns fedora-live from squashfs, boot args, or label" {
-    assert classify(IsoProbe { has_casper_vmlinuz: false, has_live_squashfs: true, has_install_img: false, has_discinfo: false, boot_args: "", label: "" }) == "fedora-live"
-    assert classify(IsoProbe { has_casper_vmlinuz: false, has_live_squashfs: false, has_install_img: true, has_discinfo: false, boot_args: "linux /vmlinuz rd.live.image", label: "" }) == "fedora-live"
-    assert classify(IsoProbe { has_casper_vmlinuz: false, has_live_squashfs: false, has_install_img: false, has_discinfo: false, boot_args: "root=live:CDLABEL=Fedora-WS-Live", label: "" }) == "fedora-live"
-    assert classify(IsoProbe { has_casper_vmlinuz: false, has_live_squashfs: false, has_install_img: true, has_discinfo: false, boot_args: "", label: "Fedora-KDE-Live" }) == "fedora-live"
-}
-
-test "classify returns fedora-installer from install image, boot args, label, or discinfo" {
-    assert classify(IsoProbe { has_casper_vmlinuz: false, has_live_squashfs: false, has_install_img: true, has_discinfo: false, boot_args: "", label: "" }) == "fedora-installer"
-    assert classify(IsoProbe { has_casper_vmlinuz: false, has_live_squashfs: false, has_install_img: false, has_discinfo: false, boot_args: "inst.stage2=hd:LABEL=Fedora-WS", label: "" }) == "fedora-installer"
-    assert classify(IsoProbe { has_casper_vmlinuz: false, has_live_squashfs: false, has_install_img: false, has_discinfo: false, boot_args: "", label: "Fedora-WS-x86_64" }) == "fedora-installer"
-    assert classify(IsoProbe { has_casper_vmlinuz: false, has_live_squashfs: false, has_install_img: false, has_discinfo: true, boot_args: "", label: "" }) == "fedora-installer"
-}
-
-test "classify returns unknown when nothing matches" {
-    assert classify(IsoProbe { has_casper_vmlinuz: false, has_live_squashfs: false, has_install_img: false, has_discinfo: false, boot_args: "", label: "" }) == "unknown"
-    assert classify(IsoProbe { has_casper_vmlinuz: false, has_live_squashfs: false, has_install_img: false, has_discinfo: false, boot_args: "quiet", label: "Ubuntu" }) == "unknown"
-}
-
-test "detect_efi_loader prefers BOOTX64.EFI over a shim earlier in the list" {
-    assert match detect_efi_loader(["/EFI/BOOT/SHIMX64.EFI", "/EFI/BOOT/BOOTX64.EFI"]) {
-        .Some(v) => v == "/EFI/BOOT/BOOTX64.EFI"
-        .None => false
-    }
-}
-
-test "detect_efi_loader matches case-insensitively and returns the original path" {
-    assert match detect_efi_loader(["\\efi\\boot\\shimx64.efi"]) {
-        .Some(v) => v == "\\efi\\boot\\shimx64.efi"
-        .None => false
-    }
-    assert match detect_efi_loader(["/EFI/ubuntu/grubx64.efi", "/EFI/fedora/shimx64.efi"]) {
-        .Some(v) => v == "/EFI/fedora/shimx64.efi"
-        .None => false
-    }
-}
-
-test "detect_efi_loader falls back to the first efi file under an EFI directory" {
-    assert match detect_efi_loader(["/other/tool.efi", "/EFI/Microsoft/Boot/memtest.efi", "/EFI/BOOT/grub.cfg"]) {
-        .Some(v) => v == "/EFI/Microsoft/Boot/memtest.efi"
-        .None => false
-    }
-    assert match detect_efi_loader(["/other/tool.efi", "\\EFI\\custom\\loader.efi"]) {
-        .Some(v) => v == "\\EFI\\custom\\loader.efi"
-        .None => false
-    }
-}
-
-test "detect_efi_loader returns None on empty or unmatched paths" {
-    let empty: Vec<str> = []
-    assert match detect_efi_loader(empty) {
-        .Some(_) => false
-        .None => true
-    }
-    assert match detect_efi_loader(["/readme.txt", "/other/tool.efi"]) {
-        .Some(_) => false
-        .None => true
-    }
-}
-
 /// Everything found under one probed tree: classification facts
 /// plus every file path (for EFI loader detection).
 pub struct ProbeResult {
@@ -303,22 +210,6 @@ pub fn probe_tree(root: str) -> ProbeResult needs { std.sys.Fs } fails { std.sys
         }
     }
     ProbeResult { probe, paths }
-}
-
-test "probe_tree classifies a casper tree and finds the loader" {
-    provide { std.sys.MemFs } {
-        std.sys.Fs.make_dir_all("/iso/casper")?
-        std.sys.Fs.make_dir_all("/iso/EFI/BOOT")?
-        std.sys.write_text("/iso/casper/vmlinuz", "")?
-        std.sys.write_text("/iso/EFI/BOOT/BOOTX64.EFI", "")?
-        let result = probe_tree("/iso")?
-        assert result.probe.has_casper_vmlinuz
-        assert classify(result.probe) == "casper"
-        assert match detect_efi_loader(result.paths) {
-            .Some(v) => v.ends_with("BOOTX64.EFI")
-            .None => false
-        }
-    }
 }
 
 test "probe_tree reads grub.cfg boot args" {

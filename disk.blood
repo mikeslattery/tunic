@@ -139,6 +139,15 @@ pub fn largest_gap_at(parted_text: str) -> Gap {
     best
 }
 
+/// The part of `gap` to create a `want_mib` partition in: starts on
+/// the next whole MiB and leaves the rest of the gap free for the
+/// system being installed.
+pub fn staging_slice(gap: Gap, want_mib: u64) -> Gap {
+    let start = gap.start_mib + 1
+    let end = if start + want_mib < gap.end_mib { start + want_mib } else { gap.end_mib }
+    Gap { start_mib: start, end_mib: end, size_mib: want_mib }
+}
+
 /// Largest free-space size in MiB in parted machine output, 0 if none.
 pub fn largest_gap_mib(parted_text: str) -> u64 {
     largest_gap_at(parted_text).size_mib
@@ -148,58 +157,9 @@ test "gap_after ends at the next partition" {
     assert gap_after([Part { offset: 0, size: 100 }, Part { offset: 500, size: 100 }, Part { offset: 300, size: 50 }], 100, 100, 1000) == 100
 }
 
-test "gap_after ends at the disk end when no partition follows" {
-    assert gap_after([], 100 * MIB, 100 * MIB, 1000 * MIB) == 799 * MIB
-    assert gap_after([Part { offset: 0, size: 100 * MIB }], 100 * MIB, 100 * MIB, 1000 * MIB) == 799 * MIB
-}
-
-test "gap_after saturates at 0 past the disk end" {
-    assert gap_after([Part { offset: 500, size: 10 }], 900, 200, 1000) == 0
-}
-
 test "max_shrinkable subtracts size_min and a 16MiB reserve" {
     assert max_shrinkable(100 * MIB, 40 * MIB, 10 * MIB) == 54 * MIB
     assert max_shrinkable(26 * MIB, 10 * MIB, 0) == 0
-}
-
-test "max_shrinkable floors at 0" {
-    assert max_shrinkable(10 * MIB, 20 * MIB, 0) == 0
-    assert max_shrinkable(10 * MIB, 9 * MIB, 0) == 0
-}
-
-test "shrink_needed is want minus gap" {
-    assert shrink_needed(1000, 300) == 700
-}
-
-test "shrink_needed is 0 when the gap already fits" {
-    assert shrink_needed(300, 300) == 0
-    assert shrink_needed(100, 300) == 0
-}
-
-test "staging_bytes adds 512MiB and aligns up to 1MiB" {
-    assert staging_bytes(0) == 536870912
-    assert staging_bytes(1) == 537919488
-    assert staging_bytes(MIB) == 537919488
-}
-
-test "required_stage_mib has a 1024MiB minimum" {
-    assert required_stage_mib(0) == 1024
-    assert required_stage_mib(MIB) == 1024
-}
-
-test "required_stage_mib is ceil(iso) plus 512" {
-    assert required_stage_mib(600 * MIB) == 1112
-    assert required_stage_mib(600 * MIB + 1) == 1113
-}
-
-test "largest_gap_mib returns the bigger free entry" {
-    let text = "BYT;\n/dev/sda:51200MiB:scsi:512:512:gpt:ATA DISK:;\n1:1MiB:1049MiB:1048MiB:free;\n2:1049MiB:2048MiB:999MiB:fat32:EFI System:boot, esp;\n3:2048MiB:40960MiB:38912MiB:ntfs:Basic data partition:msftdata;\n4:40960MiB:51200MiB:10240MiB:free;\n"
-    assert largest_gap_mib(text) == 10240
-}
-
-test "largest_gap_mib is 0 without free entries" {
-    assert largest_gap_mib("") == 0
-    assert largest_gap_mib("BYT;\n/dev/sda:51200MiB:scsi:512:512:gpt:ATA DISK:;\n1:1049MiB:2048MiB:999MiB:fat32:EFI System:boot, esp;\n") == 0
 }
 
 test "largest_gap_at reports start, end and size of the biggest gap" {

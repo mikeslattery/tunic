@@ -1,19 +1,19 @@
 namespace tunic.gui
 
 /// Form state for the one-window GUI (mirrors the main screen of
-/// the PowerShell GUI in tunic.ps1: install type, ISO path, user
-/// credentials, dual-boot size, disclaimer).
+/// the PowerShell GUI in tunic.ps1: install type, ISO path,
+/// dual-boot size, disclaimer). The Linux installer asks for the
+/// account itself.
 pub struct GuiState {
     mode: u64 = 0,
     iso: str = "",
-    user: str = "",
-    password: str = "",
     linux_gb: str = "",
     agree: bool = false,
     armed: bool = false,
+    busy: bool = false,
     found: Vec<str> = [],
     found_text: str = "",
-    status: str = "Pick an install type and ISO, tick the disclaimer, then Install.",
+    status: str = "",
 }
 
 pub enum GuiMsg {
@@ -21,14 +21,59 @@ pub enum GuiMsg {
     ModeFull,
     ModeCustom,
     IsoChanged(str),
-    UserChanged(str),
-    PasswordChanged(str),
     GbChanged(str),
     ToggleAgree,
     InstallClicked,
+    RunInstall,
+    InstallSettled,
+    Drawn,
     QuitClicked,
     FindClicked,
     UseFirstClicked,
+}
+
+/// Window size in logical points (the host applies DPI scaling). The
+/// user cannot resize it; after opening, its height follows the content.
+pub const WIN_W: u32 = 410
+pub const WIN_H: u32 = 357
+const PAD: f32 = 16.0
+
+/// Native helpers (window_win.c); no-ops off Windows.
+pub extern service WindowsHost {
+    fn relaunch_as_admin() -> u64 = "tunic_relaunch_as_admin"
+    fn enter_exe_dir() -> u64 = "tunic_enter_exe_dir"
+    fn fix_size(w_pt: u32, h_pt: u32) -> u64 = "tunic_fix_window_size"
+}
+
+/// The one accent: the selected x, the switch when on, and hover.
+fn blood_red() -> ui.Color {
+    ui.Color.from_rgb(0xf0101c, 1.0)
+}
+
+/// Button style: no fill at rest, see-through red under the pointer.
+fn button_style(color: Option<ui.Color>) -> ui.Style {
+    ui.Style {
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 6.0)
+        color: color
+        hover_bg: .Some(blood_red().with_alpha(0.05))
+        pressed_bg: .Some(blood_red().with_alpha(0.10))
+    }
+}
+
+/// Window height that exactly fits a form `body` this tall.
+pub fn fitted_height(body: ui.Rect) -> u32 {
+    std.f32.ceil(body.h + 2.0 * PAD).to_u32()
+}
+
+/// The form inside the scroll root, whose laid-out height sizes the window.
+pub fn body_id() -> ui.Id {
+    ui.key("root").child("body")
+}
+
+pub fn window_spec() -> ui.app.WindowSpec {
+    let size = ui.app.Size { w: WIN_W.to_f32(), h: WIN_H.to_f32() }
+    ui.app.WindowSpec { kind: .Standard { initial_size: size } }
 }
 
 pub fn mode_label(mode: u64, which: u64, name: str) -> str {
@@ -43,20 +88,26 @@ fn iso_msg(move s: str) -> GuiMsg {
     GuiMsg.IsoChanged(s)
 }
 
-fn user_msg(move s: str) -> GuiMsg {
-    GuiMsg.UserChanged(s)
-}
-
-fn password_msg(move s: str) -> GuiMsg {
-    GuiMsg.PasswordChanged(s)
-}
-
 fn gb_msg(move s: str) -> GuiMsg {
     GuiMsg.GbChanged(s)
 }
 
-/// CLI arguments for `run_install` built from the form. Pure, so
-/// the mapping is unit-tested without a window.
+/// What is wrong with the dual-boot size, or "". Blank means the
+/// minimum. The installer checks the upper bound against the disk.
+pub fn gb_error(s: GuiState) -> str {
+    if s.mode != 0 || s.linux_gb.trim().is_empty() {
+        return ""
+    }
+    let min = tunic.checks.min_linux_gb(tunic.guess_family(s.iso), true, 0)
+    if tunic.checks.parse_linux_gb(s.linux_gb) is .Some(gb) {
+        if gb < min { "Linux needs at least $min GB" } else { "" }
+    } else {
+        "Linux size must be a whole number of GB, like 50"
+    }
+}
+
+/// CLI arguments for `run_install` built from the form. The second
+/// Install click is the confirmation, hence --yes.
 pub fn gui_install_args(s: GuiState) -> Vec<str> {
     let mode = if s.mode == 1 {
         "full"
@@ -65,16 +116,8 @@ pub fn gui_install_args(s: GuiState) -> Vec<str> {
     } else {
         "dual"
     }
-    let args: Vec<str> = ["install", "--iso", s.iso.clone(), "--mode", mode]
-    if !s.user.is_empty() {
-        args.push("--user")
-        args.push(s.user.clone())
-    }
-    if !s.password.is_empty() {
-        args.push("--password")
-        args.push(s.password.clone())
-    }
-    if !s.linux_gb.is_empty() {
+    let args: Vec<str> = ["install", "--iso", s.iso.clone(), "--mode", mode, "--yes"]
+    if s.mode == 0 && !s.linux_gb.trim().is_empty() {
         args.push("--linux-gb")
         args.push(s.linux_gb.clone())
     }
@@ -114,83 +157,140 @@ pub fn discover_isos() -> Vec<tunic.iso.IsoEntry> needs { std.sys.Fs, std.sys.En
     tunic.iso.fedora_first(entries)
 }
 
-// The GUI handler runs the same run_install the CLI exposes. It is
-// synchronous (like the PowerShell original, which blocks its UI
-// thread through the install), so progress goes to the console.
-pub fn gui_install(s: GuiState) -> str needs { tunic.tool.Tool, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+/// Error output as one readable line: no command prefix, and no
+/// PowerShell "At line:1 char:1" trailer.
+fn error_line(raw: str) -> str {
+    let out = ""
+    for line in raw.lines() {
+        let t = line.trim()
+        if t.starts_with("At line:") {
+            break
+        }
+        if !t.is_empty() {
+            if !out.is_empty() {
+                out.push(" ")
+            }
+            out.push(t)
+        }
+    }
+    out.replace("tunic install: ", "")
+}
+
+/// Runs the same run_install as the CLI, blocking the window until it
+/// ends. There is no console, so its output is captured and the
+/// outcome is returned for the status line.
+pub fn gui_install(s: GuiState) -> str needs { tunic.tool.Tool, std.sys.Fs, std.sys.Env } {
     if s.iso.is_empty() {
         return "error: ISO path is empty"
     }
     if !s.agree {
         return "error: tick the disclaimer first"
     }
-    let code = tunic.run_install(gui_install_args(s))
-    if code == 0 {
-        "install finished"
-    } else {
-        "install failed (exit $code); see console output for details"
+    provide { std.sys.Stdio.Capture } {
+        let code = tunic.run_install(gui_install_args(s))
+        if code != 0 {
+            let err = error_line(std.sys.Stdio.Capture.stderr_text() ?? "")
+            return if err.is_empty() { "error: install failed (code $code)" } else { "error: $err" }
+        }
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if out.contains("BitLocker suspended") {
+            "Ready. Have your BitLocker recovery key at hand, then restart to begin the Linux install."
+        } else {
+            "Ready. Restart your PC to begin the Linux install."
+        }
+    }
+}
+
+/// A plain button whose only selection mark is a red x. A button
+/// label has a single color, so its own ink is clear and the same
+/// text is painted over it in pieces.
+fn mode_button(mut v: ui.View<GuiMsg>, key: str, mode: u64, which: u64, name: str, move msg: GuiMsg) {
+    let selected = mode == which
+    v.stack(key, ui.Box { w: .Hug }) { mut v =>
+        let st = v.style(button_style(.Some(ui.Color.clear())))
+        v.button_styled("action", mode_label(mode, which, name), st, move msg)
+        v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        v.row("overlay", ui.Box { w: .Hug, pad: ui.Insets.xy(8.0, 6.0) }) { mut v =>
+            v.decorative()
+            if selected {
+                let red = v.style(ui.Style { color: .Some(blood_red()) })
+                v.text("open", "[", ui.StyleId.none())
+                v.text("x", "x", red)
+                v.text("rest", "] $name", ui.StyleId.none())
+            } else {
+                v.text("rest", mode_label(mode, which, name), ui.StyleId.none())
+            }
+        }
+    }
+}
+
+/// ui.kit.switch with a blood-red track: the kit takes its accent
+/// from a fixed theme, so the track is drawn here.
+fn agree_switch(mut v: ui.View<GuiMsg>, checked: bool) {
+    let theme = ui.Theme.dark()
+    v.stack("agree", ui.Box {}) { mut v =>
+        let action = v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            color: .Some(ui.Color.clear())
+        })
+        let terms = "I have backed up any files I am not willing to lose and I am responsible for any data loss. Tunic will change my partitions and bootloader."
+        v.button_box("action", terms, .Fill, .Fill, action, GuiMsg.ToggleAgree)
+        let owner = v.last_id()
+        v.describe_switch(checked)
+        v.row("overlay", ui.Box { gap: 16.0, align: .Center, pad: ui.Insets.xy(8.0, 6.0) }) { mut v =>
+            v.decorative()
+            // A button label is a single line, so the wrapped text is drawn here.
+            v.text_box("text", terms, .Fill, .Hug, ui.StyleId.none())
+            let track = v.style(ui.Style {
+                corners: .Capsule
+                bg: .Some(if checked { blood_red() } else { theme.subtle.with_alpha(0.40) })
+                pad: ui.Insets { left: if checked { 16.0 } else { 2.0 }, top: 2.0, right: 2.0, bottom: 2.0 }
+                focus_for: owner
+            })
+            v.row("track", ui.Box { w: .Fixed { pt: 44.0 }, h: .Fixed { pt: 20.0 }, style: track }) { mut v =>
+                let thumb = v.style(ui.Style { corners: .Capsule, bg: .Some(theme.text), animate: true })
+                v.rect("thumb", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 16.0 }, style: thumb })
+            }
+        }
     }
 }
 
 pub fn draw(s: GuiState, mut v: ui.View<GuiMsg>) {
     let theme = ui.Theme.dark()
-    let root_style = v.style(ui.Style { bg: .Some(theme.bg), pad: ui.Insets.all(16.0) })
-    v.col("root", ui.Box { h: .Fill, gap: 10.0, style: root_style }) { mut v =>
-        v.text("title", "Tunic - install Linux without USB", ui.StyleId.none())
-        v.text("mode-label", "Installation type:", ui.StyleId.none())
-        v.row("modes", ui.Box { gap: 8.0 }) { mut v =>
-            v.button("mode-dual", mode_label(s.mode, 0, "Dual boot"), GuiMsg.ModeDual)
-            v.button("mode-full", mode_label(s.mode, 1, "Erase entire disk"), GuiMsg.ModeFull)
-            v.button("mode-custom", mode_label(s.mode, 2, "Custom / Advanced"), GuiMsg.ModeCustom)
+    let root_style = v.style(ui.Style { bg: .Some(theme.bg), pad: ui.Insets.all(PAD) })
+    let plain = v.style(button_style(.None))
+    v.scroll("root", ui.Box { h: .Fill, style: root_style }) { mut v =>
+        v.col("body", ui.Box { gap: 10.0 }) { mut v =>
+            v.text("title", "Tunic - USB-Free OS swapper", ui.StyleId.none())
+            v.text("mode-label", "Installation type:", ui.StyleId.none())
+            v.row("modes", ui.Box { gap: 8.0 }) { mut v =>
+                mode_button(mut v, "mode-dual", s.mode, 0, "Dual boot", GuiMsg.ModeDual)
+                mode_button(mut v, "mode-full", s.mode, 1, "Erase entire disk", GuiMsg.ModeFull)
+                mode_button(mut v, "mode-custom", s.mode, 2, "Custom / Advanced", GuiMsg.ModeCustom)
+            }
+            v.field("iso", "Linux ISO path", s.iso.clone(), ui.FieldSpec {}, iso_msg)
+            v.row("find", ui.Box { gap: 8.0 }) { mut v =>
+                v.button_styled("find-isos", "Find ISOs", plain, GuiMsg.FindClicked)
+                v.button_styled("use-first", "Use first found", plain, GuiMsg.UseFirstClicked)
+            }
+            if !s.found_text.is_empty() {
+                v.text("found", s.found_text.clone(), ui.StyleId.none())
+            }
+            if s.mode == 0 {
+                v.field("gb", "Linux size in GB (blank for minimum)", s.linux_gb.clone(), ui.FieldSpec {}, gb_msg)
+            }
+            agree_switch(mut v, s.agree)
+            v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+                v.button_styled("install", "Install", plain, GuiMsg.InstallClicked)
+                v.button_styled("quit", "Quit", plain, GuiMsg.QuitClicked)
+            }
+            if !s.status.is_empty() {
+                v.text("status", s.status.clone(), ui.StyleId.none())
+            }
         }
-        v.field("iso", "Linux ISO path", s.iso.clone(), ui.FieldSpec {}, iso_msg)
-        v.row("find", ui.Box { gap: 8.0 }) { mut v =>
-            v.button("find-isos", "Find ISOs", GuiMsg.FindClicked)
-            v.button("use-first", "Use first found", GuiMsg.UseFirstClicked)
-        }
-        v.text("found", s.found_text.clone(), ui.StyleId.none())
-        v.field("user", "User name (Fedora installer ISOs only)", s.user.clone(), ui.FieldSpec {}, user_msg)
-        v.field("password", "Password", s.password.clone(), ui.FieldSpec {}, password_msg)
-        v.field("gb", "Linux size in GB (dual boot)", s.linux_gb.clone(), ui.FieldSpec {}, gb_msg)
-        ui.kit.switch(mut v, "agree", "I understand: partitions and bootloaders will be modified. Back up first.", s.agree, GuiMsg.ToggleAgree, .Dark)
-        v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
-            v.button("install", "Install", GuiMsg.InstallClicked)
-            v.button("quit", "Quit", GuiMsg.QuitClicked)
-        }
-        v.text("status", s.status.clone(), ui.StyleId.none())
     }
 }
 
 // The window itself is opened from `main` in main.blood: only a
 // program entry body may provide the C-backed WindowHost layer
 // (a helper here would need an Ffi symbol declaration).
-
-test "discover_isos finds isos in the iso folder through memfs" {
-    provide { std.sys.MemFs, std.sys.Env.Test } {
-        std.sys.Fs.make_dir_all("iso")?
-        std.sys.write_text("iso/Fedora.iso", "x")?
-        std.sys.write_text("iso/notes.txt", "y")?
-        let found = discover_isos()
-        assert found.len() == 1
-        assert found[0].name == "Fedora.iso"
-    }
-}
-
-test "mode_label marks the selected mode" {
-    assert mode_label(1, 1, "Dual boot") == "[x] Dual boot"
-    assert mode_label(1, 0, "Dual boot") == "[ ] Dual boot"
-}
-
-test "gui_install_args builds the CLI arguments from the form" {
-    let s = GuiState { mode: 1, iso: "/f.iso", user: "bob", password: "pw", linux_gb: "40", agree: true, armed: false, found: [], found_text: "", status: "" }
-    let args = gui_install_args(s)
-    assert args.len() == 11
-    assert args[0] == "install"
-    assert args[2] == "/f.iso"
-    assert args[4] == "full"
-    assert args[6] == "bob"
-    assert args[10] == "40"
-    let bare = gui_install_args(GuiState {})
-    assert bare.len() == 5
-    assert bare[4] == "dual"
-}

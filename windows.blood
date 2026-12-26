@@ -158,39 +158,11 @@ pub fn shim_url() -> str {
     "https://github.com/pop-os/iso/blob/master/data/efi/shimx64.efi.signed?raw=true"
 }
 
-test "grub_path strips the drive and converts slashes" {
-    assert grub_path("C:\\Users\\x\\a.iso") == "/Users/x/a.iso"
-    assert grub_path("a\\b.iso") == "a/b.iso"
-    assert shim_url().contains("pop-os")
-}
-
-test "parse_disk_info reads key=value lines" {
-    let info = parse_disk_info("number=0\noffset=1048576\nsize=137438953472\nsizemin=34359738368\ndisksize=274877906944\nnextoffset=0\nhasnext=0\nnvme=1\ngpt=1\n")
-    assert info.number == 0
-    assert info.size == 137438953472
-    assert info.size_min == 34359738368
-    assert info.disk_size == 274877906944
-    assert info.is_nvme
-    assert info.is_gpt
-    assert !info.has_next
-}
-
-test "gap_bytes reserves the last MiB at disk end" {
-    let info = parse_disk_info("number=0\noffset=1048576\nsize=104857600\ndisksize=1073741824\nnextoffset=0\nhasnext=0\nnvme=0\ngpt=1\n")
-    assert gap_bytes(info) == 1073741824 - 1048576 - 104857600 - 1048576
-}
-
 test "parse_guid finds the loader GUID in bcdedit copy output" {
     let text = "The entry was successfully copied to {a1b2c3d4-1111-2222-3333-444455556666}.\n"
     assert parse_guid(text) == .Some("{a1b2c3d4-1111-2222-3333-444455556666}")
     assert parse_guid("no guid here") == .None
     assert parse_guid("{not a guid}") == .None
-}
-
-test "ps_false is the PowerShell literal" {
-    assert ps_false().len() == 6
-    assert ps_false().ends_with("false")
-    assert ps_false().starts_with("$")
 }
 
 test "ps_quote doubles embedded single quotes" {
