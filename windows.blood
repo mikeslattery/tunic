@@ -137,6 +137,33 @@ pub fn guid_body_ok(token: str) -> bool {
     token.len() > 10
 }
 
+/// Convert a Windows path to the GRUB form (tunic.ps1 getGrubPath,
+/// lines 504-506): strip the drive prefix, backslashes to slashes.
+pub fn grub_path(windows_path: str) -> str {
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < windows_path.len() {
+        if windows_path.byte(i) == ':' && start == 0 {
+            start = i + 1
+        }
+        i += 1
+    }
+    let rest: view str = windows_path[start..]
+    rest.to_owned().replace("\\", "/")
+}
+
+/// Signed shim downloaded for the casper path when Secure Boot is
+/// on (tunic.ps1:36).
+pub fn shim_url() -> str {
+    "https://github.com/pop-os/iso/blob/master/data/efi/shimx64.efi.signed?raw=true"
+}
+
+test "grub_path strips the drive and converts slashes" {
+    assert grub_path("C:\\Users\\x\\a.iso") == "/Users/x/a.iso"
+    assert grub_path("a\\b.iso") == "a/b.iso"
+    assert shim_url().contains("pop-os")
+}
+
 test "parse_disk_info reads key=value lines" {
     let info = parse_disk_info("number=0\noffset=1048576\nsize=137438953472\nsizemin=34359738368\ndisksize=274877906944\nnextoffset=0\nhasnext=0\nnvme=1\ngpt=1\n")
     assert info.number == 0

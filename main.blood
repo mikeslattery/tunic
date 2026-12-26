@@ -884,6 +884,35 @@ pub fn install_dry(opts: InstallOpts, pre: Preflight, iso_size: u64, letter: str
         return false
     }
     std.sys.Stdio.write_out("dry run: install ${opts.iso} (mode ${opts.mode}, linux ${linux_gb} GB, family ${family})\n")?
+    if family == "casper" {
+        tunic.tool.exec_planned(Planned { program: "powercfg", args: ["/h", "off"] }, true)?
+        tunic.tool.exec_planned(Planned { program: "reg.exe", args: ["ADD", "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power", "/V", "HiberbootEnabled", "/T", "REG_DWORD", "/D", "0", "/F"] }, true)?
+        if opts.mode == "dual" {
+            tunic.tool.exec_planned(Planned { program: "defrag.exe", args: ["${letter}:", "/X"] }, true)?
+            if pre.bitlocker_on {
+                tunic.tool.exec_planned(Planned { program: "manage-bde.exe", args: ["-protectors", "-disable", "${letter}:", "-RebootCount", "1"] }, true)?
+            }
+            if linux_bytes > gap0 {
+                let shrink = linux_bytes - gap0
+                let new_size = ((pre.info.size - shrink) / disk.MIB) * disk.MIB
+                tunic.tool.exec_planned(windows.power_shell("Resize-Partition -DriveLetter ${letter} -Size ${new_size} -ErrorAction Stop"), true)?
+            }
+        }
+        tunic.tool.exec_planned(Planned { program: "mountvol", args: ["Z:", "/s"] }, true)?
+        tunic.tool.exec_planned(Planned { program: "curl.exe", args: ["-L", "-o", "<state>\\grub-2.04-for-windows.zip", "https://ftp.gnu.org/gnu/grub/grub-2.04-for-windows.zip"] }, true)?
+        tunic.tool.exec_planned(Planned { program: "<state>\\grub-2.04-for-windows\\grub-install.exe", args: ["--no-nvram", "--boot-directory=Z:\\boot", "--efi-directory=Z:\\", "--target=x86_64-efi"] }, true)?
+        std.sys.Stdio.write_out("+ download signed shimx64.efi if Secure Boot is on (else grubx64.efi)\n")?
+        std.sys.Stdio.write_out("+ copy files/grub.cfg to ESP boot/grub, write grub.var.cfg and expanded preseed.cfg\n")?
+        for p in boot.bcd_install_plan(state_dir(), "", "Z", "\\EFI\\grub\\shimx64.efi", "Tunic Linux Installer") {
+            tunic.tool.exec_planned(p.clone(), true)?
+        }
+        tunic.tool.exec_planned(Planned { program: "mountvol", args: ["Z:", "/d"] }, true)?
+        if !opts.no_reboot {
+            tunic.tool.exec_planned(Planned { program: "shutdown.exe", args: ["/r", "/t", "0"] }, true)?
+        }
+        std.sys.Stdio.write_out("dry run: no changes made\n")?
+        return true
+    }
     tunic.tool.exec_planned(Planned { program: "powercfg", args: ["/h", "off"] }, true)?
     tunic.tool.exec_planned(Planned { program: "reg.exe", args: ["ADD", "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power", "/V", "HiberbootEnabled", "/T", "REG_DWORD", "/D", "0", "/F"] }, true)?
     tunic.tool.exec_planned(Planned { program: "defrag.exe", args: ["${letter}:", "/X"] }, true)?
@@ -930,8 +959,167 @@ pub fn install_dry(opts: InstallOpts, pre: Preflight, iso_size: u64, letter: str
     true
 }
 
-/// The live Windows install flow (Fedora path of tunic.ps1). The
-/// casper/Ubuntu path is not ported yet and aborts after inspect.
+/// Execute a BCD install plan: capture the GUID from the /copy
+/// step, substitute `{loader}`, record it in `bcd.id` after
+/// /addfirst, and skip the before-backup when it already exists.
+/// Returns false (after printing why) when /copy yields no GUID.
+pub fn run_bcd_install_plan(plan: Vec<Planned>, state: str) -> bool needs { tunic.tool.Tool, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero } {
+    let loader_token = ""
+    for p in plan {
+        if p.args.len() > 1 && p.args[0] == "/export" && p.args[1].ends_with("bcd-before.bak") && std.sys.Fs.exists(p.args[1])? {
+            continue
+        }
+        if p.args.contains("/copy") {
+            let out = tunic.tool.capture(p.clone())?
+            if windows.parse_guid(out) is .Some(g) {
+                loader_token = g
+            } else {
+                std.sys.Stdio.eprintln("tunic: bcdedit /copy did not return a loader GUID\n")
+                return false
+            }
+            continue
+        }
+        let step = subst_loader(p.clone(), loader_token)
+        tunic.tool.exec_planned(step.clone(), false)?
+        if step.args.contains("/addfirst") {
+            std.sys.write_text("${state}\\bcd.id", "${loader_token}\n")?
+        }
+    }
+    true
+}
+
+/// The casper (Ubuntu/Mint) live flow (tunic.ps1 installGrub):
+/// dual-boot resize, download grub-for-windows, grub-install to
+/// the ESP, tunic grub.cfg + grub.var.cfg, expanded preseed into
+/// the state dir, BCD entry to the shim (Secure Boot) or grubx64.
+/// The ISO stays on disk; the installer finds it via iso-scan.
+pub fn install_casper_live(opts: InstallOpts, pre: Preflight, iso_size: u64, letter: str) -> u8 needs { tunic.tool.Tool, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let esp_letter = ""
+    try {
+        let username = checks.sanitize_username(if opts.user.is_empty() { env_or("USERNAME", "user") } else { opts.user.clone() })
+        let cred_err = checks.credential_error(opts.password, opts.password, true, true)
+        if !cred_err.is_empty() {
+            std.sys.Stdio.eprintln("$cred_err\n")
+            return 2
+        }
+        let staging_gb = (disk.staging_bytes(iso_size) + disk.GIB - 1) / disk.GIB
+        let linux_gb = if opts.linux_gb_given { opts.linux_gb } else { checks.min_linux_gb("casper", true, staging_gb) }
+        let linux_bytes = linux_gb * disk.GIB
+        let gap0 = windows.gap_bytes(pre.info)
+        if opts.mode == "dual" {
+            let max_bytes = disk.max_shrinkable(pre.info.size, pre.info.size_min, gap0)
+            if linux_bytes > max_bytes {
+                std.sys.Stdio.eprintln("tunic install: ${linux_gb} GB exceeds the maximum shrinkable size on ${letter}:\n")
+                return 1
+            }
+            tunic.tool.exec_planned(Planned { program: "powercfg", args: ["/h", "off"] }, false)?
+            tunic.tool.exec_planned(Planned { program: "reg.exe", args: ["ADD", "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power", "/V", "HiberbootEnabled", "/T", "REG_DWORD", "/D", "0", "/F"] }, false)?
+            let _ = tunic.tool.capture_status(Planned { program: "defrag.exe", args: ["${letter}:", "/X"] }) ?? empty_output()
+            let _ = tunic.tool.capture_status(windows.power_shell("Optimize-Volume -DriveLetter ${letter} -Defrag -ErrorAction SilentlyContinue")) ?? empty_output()
+            if pre.bitlocker_on {
+                tunic.tool.exec_planned(Planned { program: "manage-bde.exe", args: ["-protectors", "-disable", "${letter}:", "-RebootCount", "1"] }, false)?
+                std.sys.Stdio.write_out("warning: BitLocker suspended for 1 reboot; make sure you have the recovery key\n")?
+            }
+            if linux_bytes > gap0 {
+                let shrink = linux_bytes - gap0
+                let new_size = ((pre.info.size - shrink) / disk.MIB) * disk.MIB
+                if new_size < pre.info.size_min {
+                    std.sys.Stdio.eprintln("tunic install: not enough shrinkable space on ${letter}:\n")
+                    return 1
+                }
+                tunic.tool.exec_planned(windows.power_shell("Resize-Partition -DriveLetter ${letter} -Size ${new_size} -ErrorAction Stop"), false)?
+            }
+        }
+        esp_letter = find_free_letter()?
+        tunic.tool.exec_planned(Planned { program: "mountvol", args: ["${esp_letter}:", "/s"] }, false)?
+        let sb = tunic.tool.capture_status(windows.power_shell("Confirm-SecureBootUEFI -ErrorAction SilentlyContinue"))?
+        let secure = sb.stdout.trim() == "True"
+        let state = state_dir()
+        std.sys.Fs.make_dir_all(state)?
+        let grub_dir = "${state}\\grub-2.04-for-windows"
+        if !std.sys.Fs.exists(grub_dir)? {
+            let zip_path = "${grub_dir}.zip"
+            tunic.tool.exec_planned(Planned { program: "curl.exe", args: ["-L", "-o", zip_path.clone(), "https://ftp.gnu.org/gnu/grub/grub-2.04-for-windows.zip"] }, false)?
+            tunic.tool.exec_planned(windows.power_shell("Expand-Archive -LiteralPath ${windows.ps_quote(zip_path)} -DestinationPath ${windows.ps_quote(state.clone())} -Force"), false)?
+            let _ = tunic.tool.capture_status(windows.power_shell("Remove-Item -LiteralPath ${windows.ps_quote(zip_path)} -Force -ErrorAction SilentlyContinue")) ?? empty_output()
+        }
+        tunic.tool.exec_planned(Planned { program: "${grub_dir}\\grub-install.exe", args: ["--no-nvram", "--boot-directory=${esp_letter}:\\boot", "--efi-directory=${esp_letter}:\\", "--target=x86_64-efi"] }, false)?
+        let grub_path_dir = "${esp_letter}:\\boot\\grub"
+        std.sys.Fs.make_dir_all("${esp_letter}:\\EFI\\grub")?
+        let efi_path = "\\EFI\\grub\\grubx64.efi"
+        if secure {
+            tunic.tool.exec_planned(Planned { program: "curl.exe", args: ["-L", "-o", "${esp_letter}:\\EFI\\grub\\shimx64.efi", windows.shim_url()] }, false)?
+            efi_path = "\\EFI\\grub\\shimx64.efi"
+        }
+        let cfg_dst = "${grub_path_dir}\\grub.cfg"
+        let cfg_orig = "${grub_path_dir}\\grub.orig.cfg"
+        if std.sys.Fs.exists(cfg_dst)? {
+            if std.sys.Fs.exists(cfg_orig)? {
+                std.sys.Fs.remove(cfg_orig)?
+            }
+            std.sys.Fs.rename(cfg_dst, cfg_orig)?
+        }
+        let grub_tpl = std.sys.Fs.read_text("files\\grub.cfg")?
+        std.sys.write_text(cfg_dst, grub_tpl)?
+        std.sys.write_text("${grub_path_dir}\\grub.var.cfg", "set iso_path='${windows.grub_path(opts.iso)}'\n")?
+        let locale = tunic.tool.capture(windows.power_shell("(Get-Culture).IetfLanguageTag"))?.trim().clone().replace("-", "_")
+        let language = tunic.tool.capture(windows.power_shell("(Get-Culture).TwoLetterISOLanguageName"))?.trim().clone()
+        let country = tunic.tool.capture(windows.power_shell("(New-Object System.Globalization.RegionInfo (Get-Culture).Name).TwoLetterISORegionName.toLower()"))?.trim().clone()
+        let hostname = if opts.hostname.is_empty() { env_or("COMPUTERNAME", "tunic").lower() } else { opts.hostname.clone() }
+        let fullname = if opts.fullname.is_empty() { username.clone() } else { opts.fullname.clone() }
+        let values = templates.preseed_values(opts.mode, "/dev/${templates.linux_disk_name(pre.info.is_nvme, pre.info.number)}", locale, language, country, "Etc/UTC", fullname, username, opts.password, hostname)
+        let preseed_tpl = std.sys.Fs.read_text("files\\preseed.cfg")?
+        std.sys.write_text("${state}\\preseed.cfg", templates.expand(preseed_tpl, values))?
+        let old_loader = if std.sys.Fs.exists("${state}\\bcd.id")? {
+            std.sys.Fs.read_text("${state}\\bcd.id")?.trim().clone()
+        } else {
+            ""
+        }
+        let plan = boot.bcd_install_plan(state, old_loader, esp_letter, efi_path, "Tunic Linux Installer")
+        if !run_bcd_install_plan(plan, state)? {
+            let _ = tunic.tool.capture_status(Planned { program: "mountvol", args: ["${esp_letter}:", "/d"] }) ?? empty_output()
+            return 1
+        }
+        let _ = tunic.tool.capture_status(Planned { program: "mountvol", args: ["${esp_letter}:", "/d"] }) ?? empty_output()
+        esp_letter = ""
+        std.sys.Stdio.write_out("install: Tunic Linux Installer boot entry installed\n")?
+        if !opts.no_reboot {
+            if opts.yes {
+                std.sys.Stdio.write_out("skipping reboot (--yes does not reboot in the Blood rewrite)\n")?
+            } else if prompt_yes("Reboot now into the Linux installer?")? {
+                tunic.tool.exec_planned(Planned { program: "shutdown.exe", args: ["/r", "/t", "0"] }, false)?
+            } else {
+                std.sys.Stdio.write_out("not rebooting; run 'shutdown /r /t 0' when ready\n")?
+            }
+        }
+        0
+    } catch {
+        std.sys.IoError { path, kind } => {
+            if !esp_letter.is_empty() {
+                let _ = tunic.tool.capture_status(Planned { program: "mountvol", args: ["${esp_letter}:", "/d"] }) ?? empty_output()
+            }
+            std.sys.Stdio.eprintln("tunic install: i/o error ($kind)\n")
+            1
+        },
+        std.sys.Nonzero { output } => {
+            if !esp_letter.is_empty() {
+                let _ = tunic.tool.capture_status(Planned { program: "mountvol", args: ["${esp_letter}:", "/d"] }) ?? empty_output()
+            }
+            std.sys.Stdio.eprintln("tunic install: command failed: ${output.stderr}\n")
+            1
+        },
+        std.Malformed { .. } => {
+            if !esp_letter.is_empty() {
+                let _ = tunic.tool.capture_status(Planned { program: "mountvol", args: ["${esp_letter}:", "/d"] }) ?? empty_output()
+            }
+            std.sys.Stdio.eprintln("tunic install: malformed file content\n")
+            1
+        },
+    }
+}
+
+/// The live Windows install flow (Fedora path of tunic.ps1).
+/// Casper ISOs branch to install_casper_live after inspect.
 pub fn install_live(opts: InstallOpts, iso_size: u64, letter: str) -> u8 needs { tunic.tool.Tool, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let iso_letter = ""
     let esp_letter = ""
@@ -963,9 +1151,8 @@ pub fn install_live(opts: InstallOpts, iso_size: u64, letter: str) -> u8 needs {
             return 1
         }
         if family == "casper" {
-            std.sys.Stdio.eprintln("tunic install: Ubuntu/Mint (casper) installs are not ported to the Blood rewrite yet; Fedora ISOs are supported\n")
             dismount_iso(opts.iso)
-            return 1
+            return install_casper_live(opts, pre, iso_size, letter)
         }
         let need_creds = family != "fedora-live"
         let username = checks.sanitize_username(if opts.user.is_empty() { env_or("USERNAME", "user") } else { opts.user.clone() })
@@ -1089,6 +1276,7 @@ pub fn install_live(opts: InstallOpts, iso_size: u64, letter: str) -> u8 needs {
         }
         if !copied_shim {
             std.sys.Stdio.eprintln("tunic install: ISO does not contain \\EFI\\BOOT\\BOOTX64.EFI required for Secure Boot\n")
+            let _ = tunic.tool.capture_status(Planned { program: "mountvol", args: ["${esp_letter}:", "/d"] }) ?? empty_output()
             dismount_iso(opts.iso)
             return 1
         }
@@ -1117,27 +1305,10 @@ pub fn install_live(opts: InstallOpts, iso_size: u64, letter: str) -> u8 needs {
             ""
         }
         let plan = boot.bcd_install_plan(state, old_loader, esp_letter, "\\EFI\\tunic\\BOOTX64.EFI", "Tunic Fedora Installer")
-        let loader_token = ""
-        for p in plan {
-            if p.args.len() > 1 && p.args[0] == "/export" && p.args[1].ends_with("bcd-before.bak") && std.sys.Fs.exists(p.args[1])? {
-                continue
-            }
-            if p.args.contains("/copy") {
-                let out = tunic.tool.capture(p.clone())?
-                if windows.parse_guid(out) is .Some(g) {
-                    loader_token = g
-                } else {
-                    std.sys.Stdio.eprintln("tunic install: bcdedit /copy did not return a loader GUID\n")
-                    dismount_iso(opts.iso)
-                    return 1
-                }
-                continue
-            }
-            let step = subst_loader(p.clone(), loader_token)
-            tunic.tool.exec_planned(step.clone(), false)?
-            if step.args.contains("/addfirst") {
-                std.sys.write_text("${state}\\bcd.id", "${loader_token}\n")?
-            }
+        if !run_bcd_install_plan(plan, state)? {
+            let _ = tunic.tool.capture_status(Planned { program: "mountvol", args: ["${esp_letter}:", "/d"] }) ?? empty_output()
+            dismount_iso(opts.iso)
+            return 1
         }
         dismount_iso(opts.iso)
         let _ = tunic.tool.capture_status(Planned { program: "mountvol", args: ["${esp_letter}:", "/d"] }) ?? empty_output()
@@ -1561,6 +1732,19 @@ test "install dry run prints the fedora plan through the fake" {
         assert out.contains("Resize-Partition")
         assert out.contains("bcdedit /copy")
         assert out.ends_with("dry run: no changes made\n")
+    }
+}
+
+test "install dry run prints the casper plan for ubuntu isos" {
+    provide { std.sys.MemFs, std.sys.Env.Test, tunic.tool.Tool.Fake, std.sys.Stdio.Capture } {
+        std.sys.write_text("/ubuntu.iso", "x")?
+        let code = run_install(["install", "--iso", "/ubuntu.iso", "--mode", "dual", "--linux-gb", "200", "--dry-run"])
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("family casper")
+        assert out.contains("grub-install.exe")
+        assert out.contains("Tunic Linux Installer")
+        assert !out.contains("New-Partition")
     }
 }
 

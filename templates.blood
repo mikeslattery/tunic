@@ -76,6 +76,38 @@ pub fn fedora_grub_values(family: str, is_full: bool, enough_ram: bool, has_repo
     values
 }
 
+/// Placeholder values for `files/preseed.cfg` (Ubuntu/Mint casper
+/// path). The mode-dependent lines mirror the conditionals the
+/// PowerShell template carried inline (preseed.cfg original
+/// lines 23-30, 38).
+pub fn preseed_values(mode: str, disk: str, locale: str, language: str, country: str, timezone: str, fullname: str, username: str, password: str, hostname: str) -> Map<str, str> {
+    let values: Map<str, str> = Map.new()
+    values.insert("DISK", disk.clone())
+    values.insert("INIT_AUTO_LINE", if mode == "dual" {
+        "d-i partman-auto/init_automatically_partition select biggest_free"
+    } else if mode == "full" {
+        "d-i partman-auto/init_automatically_partition select Guided - use entire disk"
+    } else {
+        ""
+    })
+    values.insert("METHOD_LINE", if mode == "full" { "d-i partman-auto/method string regular" } else { "" })
+    values.insert("CONFIRM_LINES", if mode == "custom" {
+        ""
+    } else {
+        "d-i partman-partitioning/confirm_write_new_label boolean true\nd-i partman-partitioning/choose_partition select finish\nd-i partman-partitioning/confirm boolean true\nd-i partman-partitioning/confirm_nooverwrite boolean true"
+    })
+    values.insert("LOCALE", locale.clone())
+    values.insert("LANGUAGE", language.clone())
+    values.insert("COUNTRY", country.clone())
+    values.insert("TIMEZONE", timezone.clone())
+    values.insert("UTC_BOOL", if mode != "dual" { "true" } else { "false" })
+    values.insert("FULLNAME", fullname.clone())
+    values.insert("USERNAME", username.clone())
+    values.insert("PASSWORD", password.clone())
+    values.insert("HOSTNAME", hostname.clone())
+    values
+}
+
 test "expand replaces a repeated placeholder twice" {
     let values: Map<str, str> = Map.new()
     values.insert("HOSTNAME", "tunic")
@@ -104,6 +136,21 @@ test "kickstart dual mode clears nothing" {
 test "kickstart custom mode is only a comment" {
     assert !kickstart_partition_cmds("custom", "sda").contains("clearpart --all")
     assert kickstart_partition_cmds("custom", "sda").contains("#")
+}
+
+test "preseed values mirror the mode conditionals" {
+    let dual = preseed_values("dual", "/dev/sda", "en_US", "en", "us", "Etc/UTC", "Bob", "bob", "pw", "host")
+    assert (dual.lookup("INIT_AUTO_LINE") ?? "").contains("biggest_free")
+    assert (dual.lookup("UTC_BOOL") ?? "") == "false"
+    assert (dual.lookup("CONFIRM_LINES") ?? "").contains("confirm_nooverwrite")
+    assert (dual.lookup("DISK") ?? "") == "/dev/sda"
+    let full = preseed_values("full", "/dev/nvme0n1", "de_DE", "de", "de", "Etc/UTC", "Bob", "bob", "pw", "host")
+    assert (full.lookup("INIT_AUTO_LINE") ?? "").contains("Guided - use entire disk")
+    assert (full.lookup("METHOD_LINE") ?? "").contains("regular")
+    assert (full.lookup("UTC_BOOL") ?? "") == "true"
+    let custom = preseed_values("custom", "/dev/sda", "en_US", "en", "us", "Etc/UTC", "Bob", "bob", "pw", "host")
+    assert (custom.lookup("INIT_AUTO_LINE") ?? "") == ""
+    assert (custom.lookup("CONFIRM_LINES") ?? "") == ""
 }
 
 test "linux disk names follow the index" {

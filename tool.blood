@@ -53,6 +53,8 @@ pub fn canned(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError, s
         }
     } else if prog == "manage-bde.exe" {
         std.sys.Output { status: .Code { code: 0 }, stdout: "BitLocker Drive Encryption: Configuration Tool\nVolume C: []\nSize: 128 GB\nProtection Status: Protection Off\n", stderr: "" }
+    } else if prog == "curl.exe" {
+        std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
     } else if prog == "powercfg" || prog == "mountvol" || prog == "reg.exe" || prog == "defrag.exe" || prog == "shutdown.exe" {
         std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
     } else if prog == "bcdedit" && cmd.args.contains("/enum") {
