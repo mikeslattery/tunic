@@ -1399,7 +1399,36 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, tunic.tool.T
     try {
         let args = std.os.args()
         let cmd = if args.len() > 0 { args[0].clone() } else { "" }
-        if cmd.is_empty() || cmd == "help" || cmd == "--help" || cmd == "-h" {
+        if cmd.is_empty() {
+            provide { ui.WindowHost } {
+                ui.app.run("Tunic", 560.0, 520.0, gui.GuiState {}, gui.draw, { (mut s: gui.GuiState, move msg: gui.GuiMsg, mut cmds: ui.Cmds<gui.GuiMsg>) -> () =>
+                    match move msg {
+                        gui.GuiMsg.ModeDual => s.mode = 0
+                        gui.GuiMsg.ModeFull => s.mode = 1
+                        gui.GuiMsg.ModeCustom => s.mode = 2
+                        gui.GuiMsg.IsoChanged(v) => s.iso = v
+                        gui.GuiMsg.UserChanged(v) => s.user = v
+                        gui.GuiMsg.PasswordChanged(v) => s.password = v
+                        gui.GuiMsg.GbChanged(v) => s.linux_gb = v
+                        gui.GuiMsg.ToggleAgree => s.agree = !s.agree
+                        gui.GuiMsg.QuitClicked => cmds.quit()
+                        gui.GuiMsg.InstallClicked => {
+                            if !s.agree {
+                                s.status = "error: tick the disclaimer first"
+                            } else if s.iso.is_empty() {
+                                s.status = "error: ISO path is empty"
+                            } else if !s.armed {
+                                s.armed = true
+                                s.status = "Click Install again to confirm - partitions will be modified."
+                            } else {
+                                s.armed = false
+                                s.status = gui.gui_install(s)
+                            }
+                        }
+                    }
+                })
+            }
+        } else if cmd == "help" || cmd == "--help" || cmd == "-h" {
             std.sys.Stdio.write_out(usage())?
             0
         } else if cmd == "version" || cmd == "--version" {

@@ -1,0 +1,141 @@
+namespace tunic.gui
+
+/// Form state for the one-window GUI (mirrors the main screen of
+/// the PowerShell GUI in tunic.ps1: install type, ISO path, user
+/// credentials, dual-boot size, disclaimer).
+pub struct GuiState {
+    mode: u64 = 0,
+    iso: str = "",
+    user: str = "",
+    password: str = "",
+    linux_gb: str = "",
+    agree: bool = false,
+    armed: bool = false,
+    status: str = "Pick an install type and ISO, tick the disclaimer, then Install.",
+}
+
+pub enum GuiMsg {
+    ModeDual,
+    ModeFull,
+    ModeCustom,
+    IsoChanged(str),
+    UserChanged(str),
+    PasswordChanged(str),
+    GbChanged(str),
+    ToggleAgree,
+    InstallClicked,
+    QuitClicked,
+}
+
+pub fn mode_label(mode: u64, which: u64, name: str) -> str {
+    if mode == which {
+        "[x] $name"
+    } else {
+        "[ ] $name"
+    }
+}
+
+fn iso_msg(move s: str) -> GuiMsg {
+    GuiMsg.IsoChanged(s)
+}
+
+fn user_msg(move s: str) -> GuiMsg {
+    GuiMsg.UserChanged(s)
+}
+
+fn password_msg(move s: str) -> GuiMsg {
+    GuiMsg.PasswordChanged(s)
+}
+
+fn gb_msg(move s: str) -> GuiMsg {
+    GuiMsg.GbChanged(s)
+}
+
+/// CLI arguments for `run_install` built from the form. Pure, so
+/// the mapping is unit-tested without a window.
+pub fn gui_install_args(s: GuiState) -> Vec<str> {
+    let mode = if s.mode == 1 {
+        "full"
+    } else if s.mode == 2 {
+        "custom"
+    } else {
+        "dual"
+    }
+    let args: Vec<str> = ["install", "--iso", s.iso.clone(), "--mode", mode]
+    if !s.user.is_empty() {
+        args.push("--user")
+        args.push(s.user.clone())
+    }
+    if !s.password.is_empty() {
+        args.push("--password")
+        args.push(s.password.clone())
+    }
+    if !s.linux_gb.is_empty() {
+        args.push("--linux-gb")
+        args.push(s.linux_gb.clone())
+    }
+    args
+}
+
+// The GUI handler runs the same run_install the CLI exposes. It is
+// synchronous (like the PowerShell original, which blocks its UI
+// thread through the install), so progress goes to the console.
+pub fn gui_install(s: GuiState) -> str needs { tunic.tool.Tool, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    if s.iso.is_empty() {
+        return "error: ISO path is empty"
+    }
+    if !s.agree {
+        return "error: tick the disclaimer first"
+    }
+    let code = tunic.run_install(gui_install_args(s))
+    if code == 0 {
+        "install finished"
+    } else {
+        "install failed (exit $code); see console output for details"
+    }
+}
+
+pub fn draw(s: GuiState, mut v: ui.View<GuiMsg>) {
+    v.col("root", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.all(16.0) }) { mut v =>
+        v.text("title", "Tunic - install Linux without USB", ui.StyleId.none())
+        v.text("mode-label", "Installation type:", ui.StyleId.none())
+        v.row("modes", ui.Box { gap: 8.0 }) { mut v =>
+            v.button("mode-dual", mode_label(s.mode, 0, "Dual boot"), GuiMsg.ModeDual)
+            v.button("mode-full", mode_label(s.mode, 1, "Erase entire disk"), GuiMsg.ModeFull)
+            v.button("mode-custom", mode_label(s.mode, 2, "Custom / Advanced"), GuiMsg.ModeCustom)
+        }
+        v.field("iso", "Linux ISO path", s.iso.clone(), ui.FieldSpec {}, iso_msg)
+        v.field("user", "User name (Fedora installer ISOs only)", s.user.clone(), ui.FieldSpec {}, user_msg)
+        v.field("password", "Password", s.password.clone(), ui.FieldSpec {}, password_msg)
+        v.field("gb", "Linux size in GB (dual boot)", s.linux_gb.clone(), ui.FieldSpec {}, gb_msg)
+        ui.kit.switch(mut v, "agree", "I understand: partitions and bootloaders will be modified. Back up first.", s.agree, GuiMsg.ToggleAgree, .Dark)
+        v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+            v.button("install", "Install", GuiMsg.InstallClicked)
+            v.button("quit", "Quit", GuiMsg.QuitClicked)
+        }
+        v.text("status", s.status.clone(), ui.StyleId.none())
+    }
+}
+
+// The window itself is opened from `main` in main.blood: only a
+// program entry body may provide the C-backed WindowHost layer
+// (a helper here would need an Ffi symbol declaration).
+
+test "mode_label marks the selected mode" {
+    assert mode_label(1, 1, "Dual boot") == "[x] Dual boot"
+    assert mode_label(1, 0, "Dual boot") == "[ ] Dual boot"
+}
+
+test "gui_install_args builds the CLI arguments from the form" {
+    let s = GuiState { mode: 1, iso: "/f.iso", user: "bob", password: "pw", linux_gb: "40", agree: true, armed: false, status: "" }
+    let args = gui_install_args(s)
+    assert args.len() == 11
+    assert args[0] == "install"
+    assert args[2] == "/f.iso"
+    assert args[4] == "full"
+    assert args[6] == "bob"
+    assert args[10] == "40"
+    let bare = gui_install_args(GuiState {})
+    assert bare.len() == 5
+    assert bare[4] == "dual"
+}
