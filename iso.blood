@@ -203,3 +203,90 @@ test "detect_efi_loader returns None on empty or unmatched paths" {
         .None => true
     }
 }
+
+/// Everything found under one probed tree: classification facts
+/// plus every file path (for EFI loader detection).
+pub struct ProbeResult {
+    probe: IsoProbe,
+    paths: Vec<str>,
+}
+
+/// Walk a mounted or extracted ISO tree at `root` (no trailing
+/// slash) and collect the probe facts `classify` needs: casper /
+/// LiveOS / install-image markers, `.discinfo`, and the first
+/// `linux`/`linuxefi` line of any `grub.cfg` as boot args. The
+/// volume label stays "" (not available from a tree), and symlinked
+/// directories are not followed.
+pub fn probe_tree(root: str) -> ProbeResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let probe = IsoProbe { has_casper_vmlinuz: false, has_live_squashfs: false, has_install_img: false, has_discinfo: false, boot_args: "", label: "" }
+    let paths: Vec<str> = []
+    let dirs: Vec<str> = [root.clone()]
+    let i: u64 = 0
+    while i < dirs.len() {
+        let dir = dirs[i].clone()
+        i += 1
+        for entry in std.sys.Fs.list(dir)? {
+            let path = "$dir/${entry.name}"
+            if entry.kind is .Dir {
+                dirs.push(path.clone())
+            } else {
+                paths.push(path.clone())
+                let lower = lower_slash(path)
+                if lower.ends_with("/casper/vmlinuz") {
+                    probe.has_casper_vmlinuz = true
+                }
+                if lower.ends_with(".squashfs") || lower.ends_with("/liveos/squashfs.img") || lower.ends_with("/liveos/rootfs.img") {
+                    probe.has_live_squashfs = true
+                }
+                if lower.ends_with("/images/install.img") || lower.ends_with("/liveos/install.img") {
+                    probe.has_install_img = true
+                }
+                if entry.name.lower() == ".discinfo" {
+                    probe.has_discinfo = true
+                }
+                if entry.name.lower() == "grub.cfg" && probe.boot_args.is_empty() {
+                    let text = try { std.sys.Fs.read_text(path)? } catch {
+                        std.Malformed { .. } => "",
+                        _ => ?,
+                    }
+                    for line in text.lines() {
+                        let t = line.trim()
+                        if (t.starts_with("linuxefi ") || t.starts_with("linux ")) && probe.boot_args.is_empty() {
+                            probe.boot_args = t.clone()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ProbeResult { probe, paths }
+}
+
+test "probe_tree classifies a casper tree and finds the loader" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/iso/casper")?
+        std.sys.Fs.make_dir_all("/iso/EFI/BOOT")?
+        std.sys.write_text("/iso/casper/vmlinuz", "")?
+        std.sys.write_text("/iso/EFI/BOOT/BOOTX64.EFI", "")?
+        let result = probe_tree("/iso")?
+        assert result.probe.has_casper_vmlinuz
+        assert classify(result.probe) == "casper"
+        assert match detect_efi_loader(result.paths) {
+            .Some(v) => v.ends_with("BOOTX64.EFI")
+            .None => false
+        }
+    }
+}
+
+test "probe_tree reads grub.cfg boot args" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/iso/EFI/BOOT")?
+        std.sys.Fs.make_dir_all("/iso/LiveOS")?
+        std.sys.write_text("/iso/LiveOS/squashfs.img", "x")?
+        std.sys.write_text("/iso/EFI/BOOT/grub.cfg", "set timeout=5\nlinuxefi /images/pxeboot/vmlinuz root=live:CDLABEL=Fedora-WS-Live rd.live.image\ninitrdefi /images/pxeboot/initrd.img\n")?
+        let result = probe_tree("/iso")?
+        assert result.probe.has_live_squashfs
+        assert result.probe.boot_args.contains("rd.live.image")
+        assert classify(result.probe) == "fedora-live"
+    }
+}

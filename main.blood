@@ -44,11 +44,63 @@ pub fn install_plan() -> Vec<Planned> {
     out
 }
 
-pub fn usage() -> str {
-    "tunic - install Linux without USB (Blood rewrite, in progress)\n\nusage: tunic <command>\n\n  plan           print the planned Windows install commands (dry run)\n  list-space     Linux: show GPT disks and free space (not ported yet)\n  stage <iso>    Linux: stage an ISO on a TUNIC_BOOT partition (not ported yet)\n  status         show staging partition and boot entries (not ported yet)\n  cleanup        remove staging partition and boot entries (not ported yet)\n  uninstall      Windows: undo BCD entry and staging (not ported yet)\n  version        print version\n  help           show this text\n"
+/// `list-space`: GPT disks from lsblk, then each disk's free gaps
+/// from parted (tunic-swap.sh cmd_list_space).
+pub fn run_list_space() needs { tunic.tool.Tool, std.sys.Stdio } fails { std.sys.IoError } {
+    let plan = linux.list_space_plan()
+    let listing = tunic.tool.capture_status(plan[0].clone())?
+    std.sys.Stdio.write_out(listing.stdout)?
+    for name in linux.gpt_disks(listing.stdout) {
+        let dev = "/dev/$name"
+        std.sys.Stdio.write_out("\n$dev:\n")?
+        let out = tunic.tool.capture_status(linux.parted_free_plan(dev))?
+        std.sys.Stdio.write_out(out.stdout)?
+        let gap = disk.largest_gap_mib(out.stdout)
+        std.sys.Stdio.write_out("largest free gap: $gap MiB\n")?
+    }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, tunic.tool.Tool } {
+/// `status`: the TUNIC_BOOT partition, Tunic Swap boot entries and
+/// BootNext (tunic-swap.sh cmd_status).
+pub fn run_status() needs { tunic.tool.Tool, std.sys.Stdio } fails { std.sys.IoError } {
+    let plan = linux.status_plan()
+    let blkid = tunic.tool.capture_status(plan[0].clone())?
+    std.sys.Stdio.write_out(blkid.stdout)?
+    let efi = tunic.tool.capture_status(plan[1].clone())?
+    std.sys.Stdio.write_out(efi.stdout)?
+    for num in linux.tunic_swap_numbers(linux.parse_efibootmgr(efi.stdout)) {
+        std.sys.Stdio.write_out("tunic swap entry: $num\n")?
+    }
+    if linux.bootnext_of(efi.stdout) is .Some(next_num) {
+        std.sys.Stdio.write_out("BootNext: $next_num\n")?
+    }
+    let probe = plan[2].clone()
+    if linux.blkid_device_of(blkid.stdout) is .Some(dev) {
+        probe.args.push(dev)
+    }
+    let listing = tunic.tool.capture_status(move probe)?
+    std.sys.Stdio.write_out(listing.stdout)?
+}
+
+/// `inspect <dir>`: classify a mounted or extracted ISO tree and
+/// report its EFI loader.
+pub fn run_inspect(root: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let result = iso.probe_tree(root)?
+    std.sys.Stdio.write_out("path: $root\n")?
+    std.sys.Stdio.write_out("family: ${iso.classify(result.probe)}\n")?
+    std.sys.Stdio.write_out("files: ${result.paths.len()}\n")?
+    if iso.detect_efi_loader(result.paths) is .Some(loader) {
+        std.sys.Stdio.write_out("efi_loader: $loader\n")?
+    } else {
+        std.sys.Stdio.write_out("efi_loader: none\n")?
+    }
+}
+
+pub fn usage() -> str {
+    "tunic - install Linux without USB (Blood rewrite, in progress)\n\nusage: tunic <command>\n\n  plan           print the planned Windows install commands (dry run)\n  list-space     Linux: show GPT disks and free space\n  stage <iso>    Linux: stage an ISO on a TUNIC_BOOT partition (not ported yet)\n  status         show staging partition and boot entries\n  inspect <dir>  classify a mounted or extracted ISO tree\n  cleanup        remove staging partition and boot entries (not ported yet)\n  uninstall      Windows: undo BCD entry and staging (not ported yet)\n  version        print version\n  help           show this text\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, tunic.tool.Tool } {
     try {
         let args = std.os.args()
         let cmd = if args.len() > 0 { args[0].clone() } else { "" }
@@ -63,7 +115,21 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, tunic.tool.Tool } {
                 tunic.tool.exec_planned(p.clone(), true)?
             }
             0
-        } else if cmd == "list-space" || cmd == "stage" || cmd == "status" || cmd == "cleanup" || cmd == "uninstall" || cmd == "inspect" {
+        } else if cmd == "list-space" {
+            run_list_space()?
+            0
+        } else if cmd == "status" {
+            run_status()?
+            0
+        } else if cmd == "inspect" {
+            if args.len() > 1 {
+                run_inspect(args[1].clone())?
+                0
+            } else {
+                std.sys.Stdio.eprintln("usage: tunic inspect <mounted-iso-dir>\n")
+                2
+            }
+        } else if cmd == "stage" || cmd == "cleanup" || cmd == "uninstall" {
             std.sys.Stdio.eprintln("tunic: '$cmd' is not ported yet; try 'tunic plan'\n")
             1
         } else {
@@ -96,6 +162,37 @@ test "install plan disables hibernation, mounts the ESP and ends with BCD export
 test "usage names the commands" {
     assert usage().contains("plan")
     assert usage().contains("stage <iso>")
+}
+
+test "list-space prints gpt disks and gaps through the fake" {
+    provide { tunic.tool.Tool.Fake, std.sys.Stdio.Capture } {
+        run_list_space()?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("/dev/sda:")
+        assert out.contains("largest free gap: 1048 MiB")
+        assert !out.contains("/dev/sdb:")
+    }
+}
+
+test "status prints staging device and tunic entries through the fake" {
+    provide { tunic.tool.Tool.Fake, std.sys.Stdio.Capture } {
+        run_status()?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("/dev/sdb1:")
+        assert out.contains("tunic swap entry: 0002")
+        assert out.contains("BootNext: 0002")
+    }
+}
+
+test "inspect classifies a mounted tree through memfs" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/iso/EFI/BOOT")?
+        std.sys.write_text("/iso/EFI/BOOT/BOOTX64.EFI", "")?
+        run_inspect("/iso")?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("family: unknown")
+        assert out.contains("efi_loader: /iso/EFI/BOOT/BOOTX64.EFI\n")
+    }
 }
 
 test "plan command dry run prints the install plan" {

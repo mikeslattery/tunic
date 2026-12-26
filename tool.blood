@@ -4,8 +4,14 @@ namespace tunic.tool
 /// tools (bcdedit, efibootmgr, lsblk, ...) whose output the rest of
 /// the rewrite parses. `std.sys.Process.Test` is canned-empty and
 /// useless for that.
+///
+/// `run` requires exit code zero (fails `Nonzero`); `run_status`
+/// returns whatever the tool printed and exited with, which is
+/// what read-only probes (`blkid -L` with no match, `efibootmgr`
+/// summaries, ...) need.
 pub service Tool default Tool.Live {
     fn run(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError, std.sys.Nonzero }
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError }
 }
 
 /// The live implementation: run the command for real.
@@ -13,36 +19,94 @@ pub layer Tool.Live: Tool needs { std.sys.Process } {
     fn run(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError, std.sys.Nonzero } {
         std.sys.Process.run(cmd)?
     }
+
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        std.sys.Process.run_status(cmd)?
+    }
 }
 
-/// Stateless fake keyed on the program (and, for bcdedit, the
-/// "/enum" argument), returning canned output shaped like the real
-/// tools. Anything else fails with a NotFound IoError.
+/// Canned outputs for the fake layer, keyed on the program (and,
+/// for bcdedit/lsblk, an argument). Unknown programs fail NotFound.
+pub fn canned(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError, std.sys.Nonzero } {
+    let prog = cmd.program.clone()
+    if prog == "bcdedit" && cmd.args.contains("/enum") {
+        std.sys.Output {
+            status: .Code { code: 0 },
+            stdout: "Windows Boot Manager\n--------------------\nidentifier              {bootmgr}\ndevice                  partition=C:\npath                    \\EFI\\Microsoft\\Boot\\bootmgfw.efi\ndescription             Windows Boot Manager\nlocale                  en-US\ninherit                 {globalsettings}\ndefault                 {current}\nresumeobject            {a1b2c3d4-1111-2222-3333-444455556666}\ndisplayorder            {current}\ntoolsdisplayorder       {memdiag}\ntimeout                 30\n\nWindows Loader\n--------------\nidentifier              {current}\ndevice                  partition=C:\npath                    \\Windows\\system32\\winload.efi\ndescription             Windows 11\nlocale                  en-US\ninherit                 {bootloadersettings}\nrecoverysequence        {a1b2c3d4-1111-2222-3333-444455556666}\ndisplaymessageoverride  Recovery\nosdevice                partition=C:\nsystemroot              \\Windows\nresumeobject            {a1b2c3d4-1111-2222-3333-444455556666}\nnx                      OptIn\nbootmenupolicy          Standard\n",
+            stderr: "",
+        }
+    } else if prog == "efibootmgr" {
+        std.sys.Output {
+            status: .Code { code: 0 },
+            stdout: "Boot0001* Ubuntu\nBoot0002  Tunic Swap (fedora)\nBootCurrent: 0001\nBootNext: 0002\nBootOrder: 0001,0002\n",
+            stderr: "",
+        }
+    } else if prog == "lsblk" && cmd.args.contains("NAME,TYPE,PTTYPE") {
+        std.sys.Output {
+            status: .Code { code: 0 },
+            stdout: "sda disk gpt\nsdb disk dos\n",
+            stderr: "",
+        }
+    } else if prog == "lsblk" {
+        std.sys.Output {
+            status: .Code { code: 0 },
+            stdout: "NAME    SIZE TYPE FSTYPE LABEL      MOUNTPOINTS\nsda     238G disk\nsda1      1M part\nsda2    512M part vfat   EFI-SYSTEM /boot/efi\nsda3  237.4G part xfs                      /\nsdb     1.8T disk\nsdb1    512M part vfat   ESP\nsdb2    1.8T part ntfs   Data\n",
+            stderr: "",
+        }
+    } else if prog == "parted" {
+        std.sys.Output {
+            status: .Code { code: 0 },
+            stdout: "BYT;\n/dev/sda:262144MiB:ata:512:512:gpt:ATA VBOX HARDDISK:;\n1:1049MiB:2097MiB:1048MiB:free;\n2:2097MiB:262144MiB:260047MiB:ntfs:Basic data partition:;\n",
+            stderr: "",
+        }
+    } else if prog == "blkid" {
+        std.sys.Output {
+            status: .Code { code: 0 },
+            stdout: "/dev/sdb1: LABEL=\"TUNIC_BOOT\" UUID=\"1234-ABCD\" TYPE=\"vfat\"\n",
+            stderr: "",
+        }
+    } else {
+        fail std.sys.io(std.sys.IoKind.NotFound, prog)
+    }
+}
+
+/// Stateless fake tool layer used by tests.
 pub layer Tool.Fake: Tool {
     fn run(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError, std.sys.Nonzero } {
-        let prog = cmd.program.clone()
-        if prog == "bcdedit" && cmd.args.contains("/enum") {
-            std.sys.Output {
-                status: .Code { code: 0 },
-                stdout: "Windows Boot Manager\n--------------------\nidentifier              {bootmgr}\ndevice                  partition=C:\npath                    \\EFI\\Microsoft\\Boot\\bootmgfw.efi\ndescription             Windows Boot Manager\nlocale                  en-US\ninherit                 {globalsettings}\ndefault                 {current}\nresumeobject            {a1b2c3d4-1111-2222-3333-444455556666}\ndisplayorder            {current}\ntoolsdisplayorder       {memdiag}\ntimeout                 30\n\nWindows Loader\n--------------\nidentifier              {current}\ndevice                  partition=C:\npath                    \\Windows\\system32\\winload.efi\ndescription             Windows 11\nlocale                  en-US\ninherit                 {bootloadersettings}\nrecoverysequence        {a1b2c3d4-1111-2222-3333-444455556666}\ndisplaymessageoverride  Recovery\nosdevice                partition=C:\nsystemroot              \\Windows\nresumeobject            {a1b2c3d4-1111-2222-3333-444455556666}\nnx                      OptIn\nbootmenupolicy          Standard\n",
-                stderr: "",
-            }
-        } else if prog == "efibootmgr" {
-            std.sys.Output {
-                status: .Code { code: 0 },
-                stdout: "Boot0001* Ubuntu\nBoot0002  Tunic Swap (fedora)\nBootCurrent: 0001\nBootNext: 0002\nBootOrder: 0001,0002\n",
-                stderr: "",
-            }
-        } else if prog == "lsblk" {
-            std.sys.Output {
-                status: .Code { code: 0 },
-                stdout: "NAME    SIZE TYPE FSTYPE LABEL      MOUNTPOINTS\nsda     238G disk\nsda1      1M part\nsda2    512M part vfat   EFI-SYSTEM /boot/efi\nsda3  237.4G part xfs                      /\nsdb     1.8T disk\nsdb1    512M part vfat   ESP\nsdb2    1.8T part ntfs   Data\n",
-                stderr: "",
-            }
-        } else {
-            fail std.sys.io(std.sys.IoKind.NotFound, prog)
+        canned(cmd)?
+    }
+
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        try { canned(cmd)? } catch {
+            std.sys.Nonzero { output } => output,
+            std.sys.IoError { path, kind } => fail std.sys.io(kind, path),
         }
     }
+}
+
+/// Build the `std.sys.Command` for a planned command.
+pub fn command_of(move p: tunic.Planned) -> std.sys.Command {
+    std.sys.Command {
+        program: p.program,
+        args: p.args,
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 0,
+        raw_win_args: .None,
+    }
+}
+
+/// Run a planned command (exit zero required) and return its stdout.
+pub fn capture(move p: tunic.Planned) -> str needs { Tool } fails { std.sys.IoError, std.sys.Nonzero } {
+    Tool.run(command_of(move p))?.stdout
+}
+
+/// Run a planned command whatever its exit code and return the
+/// full captured output.
+pub fn capture_status(move p: tunic.Planned) -> std.sys.Output needs { Tool } fails { std.sys.IoError } {
+    Tool.run_status(command_of(move p))?
 }
 
 /// Execute (or, when `dry`, just print) one planned command through
@@ -52,18 +116,8 @@ pub fn exec_planned(move p: tunic.Planned, dry: bool) needs { Tool, std.sys.Stdi
         let line = tunic.render(p)
         std.sys.Stdio.write_out("+ $line\n")?
     } else {
-        let cmd = std.sys.Command {
-            program: p.program,
-            args: p.args,
-            cwd: "",
-            env: .None,
-            stdout: .Capture,
-            stderr: .Capture,
-            timeout_ns: 0,
-            raw_win_args: .None,
-        }
-        let out = Tool.run(cmd)?
-        std.sys.Stdio.write_out(out.stdout)?
+        let out = capture(move p)?
+        std.sys.Stdio.write_out(out)?
     }
 }
 
@@ -78,5 +132,19 @@ test "tool exec runs through the fake and writes canned bcdedit output" {
     provide { Tool.Fake, std.sys.Stdio.Capture } {
         exec_planned(tunic.Planned { program: "bcdedit", args: ["/enum"] }, false)?
         assert std.sys.Stdio.Capture.stdout_text()?.contains("{bootmgr}")
+    }
+}
+
+test "capture_status returns canned output" {
+    provide { Tool.Fake } {
+        let out = capture_status(tunic.Planned { program: "efibootmgr", args: [] })?
+        assert out.stdout.contains("Boot0002")
+    }
+}
+
+test "capture reads fake lsblk partition types" {
+    provide { Tool.Fake } {
+        let out = capture(tunic.Planned { program: "lsblk", args: ["-dno", "NAME,TYPE,PTTYPE"] })?
+        assert out.contains("sda disk gpt")
     }
 }
