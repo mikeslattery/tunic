@@ -7,22 +7,12 @@ indent_size = 4
 trim_trailing_whitespace = true
 end_of_line = lf
 
-[*.{cmd,bat,ps1,psm1,psd1,nsi}]
-end_of_line = crlf
-
-[*.{ps1xml,props,xml.yaml,yml}]
-indent_size = 2
-
-[*.sh]
+[*.yml]
 indent_size = 2
 
 [*.md]
-indent_size = undef
+indent_size = unset
 
-[*.go]
-indent_style = tab
-
-[{LICENSE,garbage.txt}]
-indent_size = undef
-trim_trailing_whitespace = undef
-
+[LICENSE]
+indent_size = unset
+trim_trailing_whitespace = unset
