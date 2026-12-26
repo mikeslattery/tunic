@@ -1225,6 +1225,120 @@ pub fn run_install(args: Vec<str>) -> u8 needs { tunic.tool.Tool, std.sys.Fs, st
     }
 }
 
+/// `uninstall`: undo the Windows install (tunic.ps1 uninstall):
+/// delete the BCD entry, ESP `EFI\tunic` + grub.cfg handling,
+/// TUNIC_BOOT partitions, and the %ProgramData%\tunic state dir.
+/// C: is not grown back and hibernation is not re-enabled (same
+/// as the original).
+pub fn run_uninstall(args: Vec<str>) -> u8 needs { tunic.tool.Tool, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    try {
+        let dry_run = args.contains("--dry-run")
+        let yes = args.contains("-y") || args.contains("--yes")
+        let help = args.contains("-h") || args.contains("--help")
+        if help {
+            std.sys.Stdio.write_out(usage())?
+            return 0
+        }
+        let state = state_dir()
+        let old_loader = if std.sys.Fs.exists("${state}\\bcd.id")? {
+            std.sys.Fs.read_text("${state}\\bcd.id")?.trim().clone()
+        } else {
+            ""
+        }
+        if dry_run {
+            std.sys.Stdio.write_out("dry run: uninstall\n")?
+            let guid = if old_loader.is_empty() { "<from-bcd.id>" } else { old_loader.clone() }
+            for p in boot.bcd_uninstall_plan(guid) {
+                tunic.tool.exec_planned(p.clone(), true)?
+            }
+            tunic.tool.exec_planned(Planned { program: "mountvol", args: ["Z:", "/s"] }, true)?
+            std.sys.Stdio.write_out("+ delete ESP EFI\\tunic; restore EFI\\BOOT\\grub.tunic.bak or delete Tunic grub.cfg; delete ESP boot\n")?
+            std.sys.Stdio.write_out("+ remove TUNIC_BOOT partitions\n")?
+            std.sys.Stdio.write_out("+ delete ${state}\n")?
+            tunic.tool.exec_planned(Planned { program: "mountvol", args: ["Z:", "/d"] }, true)?
+            std.sys.Stdio.write_out("dry run: no changes made\n")?
+            return 0
+        }
+        let admin = tunic.tool.capture(windows.power_shell("[bool]([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)"))?
+        if admin.trim() != "True" {
+            std.sys.Stdio.eprintln("tunic uninstall: must run from an elevated PowerShell prompt\n")
+            return 1
+        }
+        if !yes && !prompt_yes("Remove the Tunic boot entry, ESP files, staging partitions and ${state}?")? {
+            std.sys.Stdio.eprintln("tunic uninstall: aborted\n")
+            return 1
+        }
+        let esp_letter = ""
+        try {
+            if !old_loader.is_empty() {
+                let plan = boot.bcd_uninstall_plan(old_loader)
+                tunic.tool.exec_planned(plan[0].clone(), false)?
+            }
+            esp_letter = find_free_letter()?
+            tunic.tool.exec_planned(Planned { program: "mountvol", args: ["${esp_letter}:", "/s"] }, false)?
+            if std.sys.Fs.exists("${esp_letter}:\\EFI\\tunic")? {
+                std.sys.Fs.remove_tree("${esp_letter}:\\EFI\\tunic")?
+            }
+            let esp_cfg = "${esp_letter}:\\EFI\\BOOT\\grub.cfg"
+            let esp_bak = "${esp_letter}:\\EFI\\BOOT\\grub.tunic.bak"
+            if std.sys.Fs.exists(esp_bak)? {
+                let b = std.sys.Fs.read(esp_bak)?
+                std.sys.Fs.write(esp_cfg, b)?
+                std.sys.Fs.remove(esp_bak)?
+            } else if std.sys.Fs.exists(esp_cfg)? {
+                let cfg = try { std.sys.Fs.read_text(esp_cfg)? } catch {
+                    std.Malformed { .. } => "",
+                    _ => ?,
+                }
+                if cfg.starts_with("# Tunic Linux Installer") {
+                    std.sys.Fs.remove(esp_cfg)?
+                }
+            }
+            if std.sys.Fs.exists("${esp_letter}:\\boot")? {
+                std.sys.Fs.remove_tree("${esp_letter}:\\boot")?
+            }
+            let _ = tunic.tool.capture_status(Planned { program: "mountvol", args: ["${esp_letter}:", "/d"] }) ?? empty_output()
+            esp_letter = ""
+            let listing = tunic.tool.capture(windows.power_shell("(Get-Volume -FileSystemLabel TUNIC_BOOT -ErrorAction SilentlyContinue | Get-Partition -ErrorAction SilentlyContinue | Select-Object DiskNumber, PartitionNumber | ConvertTo-Csv -NoTypeInformation) -join \"`n\""))?
+            for line in listing.lines() {
+                let fields = line.split(",")
+                if fields.len() >= 2 {
+                    let disk_n = checks.parse_gb(fields[0].trim()) ?? 0
+                    let part_n = checks.parse_gb(fields[1].trim()) ?? 0
+                    if part_n > 0 {
+                        let script = "Remove-Partition -DiskNumber ${disk_n} -PartitionNumber ${part_n} -Confirm:${windows.ps_false()}"
+                        tunic.tool.exec_planned(windows.power_shell(script), false)?
+                    }
+                }
+            }
+            if std.sys.Fs.exists(state)? {
+                std.sys.Fs.remove_tree(state)?
+            }
+            std.sys.Stdio.write_out("uninstall: done\n")?
+            0
+        } catch {
+            std.sys.IoError { path, kind } => {
+                if !esp_letter.is_empty() {
+                    let _ = tunic.tool.capture_status(Planned { program: "mountvol", args: ["${esp_letter}:", "/d"] }) ?? empty_output()
+                }
+                std.sys.Stdio.eprintln("tunic uninstall: i/o error ($kind)\n")
+                1
+            },
+            std.sys.Nonzero { output } => {
+                if !esp_letter.is_empty() {
+                    let _ = tunic.tool.capture_status(Planned { program: "mountvol", args: ["${esp_letter}:", "/d"] }) ?? empty_output()
+                }
+                std.sys.Stdio.eprintln("tunic uninstall: command failed: ${output.stderr}\n")
+                1
+            },
+        }
+    } catch {
+        std.sys.IoError { .. } => 1,
+        std.sys.Nonzero { .. } => 1,
+        std.Malformed { .. } => 1,
+    }
+}
+
 /// `list-space`: GPT disks from lsblk, then each disk's free gaps
 /// from parted (tunic-swap.sh cmd_list_space).
 pub fn run_list_space() needs { tunic.tool.Tool, std.sys.Stdio } fails { std.sys.IoError } {
@@ -1278,7 +1392,7 @@ pub fn run_inspect(root: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sy
 }
 
 pub fn usage() -> str {
-    "tunic - install Linux without USB (Blood rewrite, in progress)\n\nusage: tunic <command>\n\n  plan           print the planned Windows install commands (dry run)\n  install --iso <path> [--mode dual|full|custom] [--linux-gb N] [--dry-run] [--user U --password P]  Windows: install Fedora from an ISO\n  list-space     Linux: show GPT disks and free space\n  stage <iso>    Linux: stage an ISO on a TUNIC_BOOT partition\n  status         show staging partition and boot entries\n  inspect <dir>  classify a mounted or extracted ISO tree\n  cleanup        remove staging partition and boot entries\n  uninstall      Windows: undo BCD entry and staging (not ported yet)\n  version        print version\n  help           show this text\n"
+    "tunic - install Linux without USB (Blood rewrite, in progress)\n\nusage: tunic <command>\n\n  plan           print the planned Windows install commands (dry run)\n  install --iso <path> [--mode dual|full|custom] [--linux-gb N] [--dry-run] [--user U --password P]  Windows: install Fedora from an ISO\n  list-space     Linux: show GPT disks and free space\n  stage <iso>    Linux: stage an ISO on a TUNIC_BOOT partition\n  status         show staging partition and boot entries\n  inspect <dir>  classify a mounted or extracted ISO tree\n  cleanup        remove staging partition and boot entries\n  uninstall      Windows: undo BCD entry and staging\n  version        print version\n  help           show this text\n"
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, tunic.tool.Tool } {
@@ -1317,8 +1431,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, tunic.tool.T
         } else if cmd == "cleanup" {
             run_cleanup(args.clone())
         } else if cmd == "uninstall" {
-            std.sys.Stdio.eprintln("tunic: '$cmd' is not ported yet; try 'tunic plan'\n")
-            1
+            run_uninstall(args.clone())
         } else {
             std.sys.Stdio.eprintln("tunic: unknown command '$cmd'\n")
             std.sys.Stdio.write_out(usage())?
@@ -1430,6 +1543,18 @@ test "cleanup dry run prints entry and partition removal through the fake" {
         assert out.contains("verify .tunic-swap marker")
         assert out.contains("efibootmgr -b 0002 -B")
         assert out.contains("parted -s <disk> rm <partnum>")
+        assert out.ends_with("dry run: no changes made\n")
+    }
+}
+
+test "uninstall dry run prints the recorded guid deletion" {
+    provide { std.sys.MemFs, std.sys.Env.Test, tunic.tool.Tool.Fake, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("C:\\ProgramData\\tunic")?
+        std.sys.write_text("C:\\ProgramData\\tunic\\bcd.id", "{11111111-2222-3333-4444-555555555555}\n")?
+        let code = run_uninstall(["uninstall", "--dry-run"])
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("bcdedit /delete {11111111-2222-3333-4444-555555555555} /cleanup /f")
         assert out.ends_with("dry run: no changes made\n")
     }
 }
