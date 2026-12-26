@@ -84,6 +84,19 @@ pub fn gpt_disks(lsblk_text: str) -> Vec<str> {
     out
 }
 
+/// First line of `after` that does not appear in `before` — the
+/// `comm -13` trick tunic-swap.sh uses to find the partition it
+/// just created (lsblk PATH listings before/after mkpart).
+pub fn new_path_line(before: str, after: str) -> Option<str> {
+    let before_lines = before.lines()
+    for line in after.lines() {
+        if !before_lines.contains(line) {
+            return .Some(line.clone())
+        }
+    }
+    .None
+}
+
 /// First `list-space` step only: list disks and their partition
 /// table types. The per-disk `parted ... print free` steps need the
 /// disk name at runtime, so the executor generates them with
@@ -163,4 +176,9 @@ test "plans mirror the lsblk, parted, blkid and efibootmgr probes" {
     assert status[0].program == "blkid"
     assert status[1].program == "efibootmgr"
     assert status[2].program == "lsblk"
+}
+
+test "new_path_line finds the line added after mkpart" {
+    assert new_path_line("/dev/sda\n/dev/sda1\n", "/dev/sda\n/dev/sda1\n/dev/sda2\n") == .Some("/dev/sda2")
+    assert new_path_line("/dev/sda\n", "/dev/sda\n") == .None
 }

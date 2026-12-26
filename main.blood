@@ -44,6 +44,448 @@ pub fn install_plan() -> Vec<Planned> {
     out
 }
 
+/// Parsed `stage` options (tunic-swap.sh cmd_stage flags).
+pub struct StageOpts {
+    iso: str,
+    partition: str,
+    create_on: str,
+    size_mib: u64,
+    size_given: bool,
+    label: str,
+    efi: str,
+    no_bootnext: bool,
+    no_reboot: bool,
+    dry_run: bool,
+    yes: bool,
+    help: bool,
+    bad: str,
+}
+
+/// Parse stage arguments. `args` is the full argv (first user arg
+/// at [0]); a leading "stage" token is skipped, and a bare `*.iso`
+/// first arg is taken as the ISO (the tunic-swap.sh shorthand).
+pub fn parse_stage_args(args: Vec<str>) -> StageOpts {
+    let opts = StageOpts { iso: "", partition: "", create_on: "", size_mib: 0, size_given: false, label: "", efi: "", no_bootnext: false, no_reboot: false, dry_run: false, yes: false, help: false, bad: "" }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "stage" {
+            continue
+        }
+        if a == "--partition" || a == "--create-on" || a == "--size" || a == "--label" || a == "--efi" {
+            if i >= args.len() {
+                if opts.bad.is_empty() {
+                    opts.bad = a.clone()
+                }
+            } else {
+                let v = args[i].clone()
+                i += 1
+                if a == "--partition" {
+                    opts.partition = v
+                } else if a == "--create-on" {
+                    opts.create_on = v
+                } else if a == "--size" {
+                    opts.size_given = true
+                    opts.size_mib = stage_parse_mib(v)
+                } else if a == "--label" {
+                    opts.label = v
+                } else if a == "--efi" {
+                    opts.efi = v
+                }
+            }
+        } else if a == "--no-bootnext" {
+            opts.no_bootnext = true
+        } else if a == "--no-reboot" {
+            opts.no_reboot = true
+        } else if a == "--dry-run" {
+            opts.dry_run = true
+        } else if a == "-y" || a == "--yes" {
+            opts.yes = true
+        } else if a == "-h" || a == "--help" {
+            opts.help = true
+        } else if a.starts_with("-") {
+            if opts.bad.is_empty() {
+                opts.bad = a.clone()
+            }
+        } else if opts.iso.is_empty() {
+            opts.iso = a.clone()
+        } else if opts.bad.is_empty() {
+            opts.bad = a.clone()
+        }
+    }
+    opts
+}
+
+pub fn stage_parse_mib(text: str) -> u64 {
+    checks.parse_gb(text) ?? 0
+}
+
+pub fn label_or_default(opts: StageOpts) -> str {
+    if opts.label.is_empty() {
+        stage.default_label(opts.iso)
+    } else {
+        opts.label.clone()
+    }
+}
+
+/// Ask a yes/no question; true only for answers starting with y/Y.
+pub fn prompt_yes(question: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$question [y/N] ")?
+    let buf = std.bytes.Bytes.with_capacity(64)
+    let n = std.sys.Stdio.read_in(mut buf)?
+    if n == 0 {
+        return false
+    }
+    let text = try { buf.to_str()? } catch {
+        std.Malformed { .. } => ""
+    }
+    text.trim().lower().starts_with("y")
+}
+
+pub fn empty_output() -> std.sys.Output {
+    std.sys.Output { status: .Unknown, stdout: "", stderr: "" }
+}
+
+/// Best-effort unmount of both stage mounts; never fails.
+pub fn cleanup_mounts(iso_mnt: str, boot_mnt: str) needs { tunic.tool.Tool } {
+    let _ = tunic.tool.capture_status(Planned { program: "umount", args: [boot_mnt.clone()] }) ?? empty_output()
+    let _ = tunic.tool.capture_status(Planned { program: "umount", args: [iso_mnt.clone()] }) ?? empty_output()
+}
+
+/// Print the stage plan without touching any disk. Returns false
+/// when target resolution already fails (no gap / no TUNIC_BOOT).
+pub fn run_stage_dry(opts: StageOpts, want_mib: u64, label: str) -> bool needs { tunic.tool.Tool, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Stdio.write_out("dry run: stage ${opts.iso} (need $want_mib MiB)\n")?
+    let target = ""
+    let gap_start: u64 = 0
+    let gap_end: u64 = 0
+    if !opts.create_on.is_empty() {
+        let out = tunic.tool.capture_status(linux.parted_free_plan(opts.create_on))?
+        let gap = disk.largest_gap_at(out.stdout)
+        if gap.size_mib < want_mib {
+            std.sys.Stdio.eprintln("tunic stage: no free gap of $want_mib MiB on ${opts.create_on} (largest: ${gap.size_mib} MiB)\n")
+            return false
+        }
+        gap_start = gap.start_mib
+        gap_end = gap.end_mib
+        target = "<new TUNIC_BOOT partition>"
+    } else if !opts.partition.is_empty() {
+        target = opts.partition.clone()
+    } else {
+        let blkid = tunic.tool.capture_status(Planned { program: "blkid", args: ["-L", "TUNIC_BOOT"] })?
+        if linux.blkid_device_of(blkid.stdout) is .Some(dev) {
+            target = dev
+        } else {
+            std.sys.Stdio.eprintln("tunic stage: no existing TUNIC_BOOT partition; run 'tunic list-space' or pass --create-on/--partition\n")
+            return false
+        }
+    }
+    tunic.tool.exec_planned(Planned { program: "mount", args: ["-o", "loop,ro", opts.iso.clone(), "<iso-mnt>"] }, true)?
+    std.sys.Stdio.write_out("+ probe <iso-mnt> (fat32 limits, efi loader)\n")?
+    if !opts.create_on.is_empty() {
+        tunic.tool.exec_planned(Planned { program: "parted", args: ["-s", opts.create_on.clone(), "mkpart", "TUNIC_BOOT", "fat32", "${gap_start + 1}MiB", "${gap_end}MiB"] }, true)?
+    }
+    tunic.tool.exec_planned(Planned { program: "mkfs.vfat", args: ["-F", "32", "-n", "TUNIC_BOOT", target.clone()] }, true)?
+    tunic.tool.exec_planned(Planned { program: "mount", args: [target.clone(), "<boot-mnt>"] }, true)?
+    let copy_args = stage.rsync_args()
+    copy_args.push("<iso-mnt>/")
+    copy_args.push("<boot-mnt>/")
+    tunic.tool.exec_planned(Planned { program: "rsync", args: copy_args }, true)?
+    std.sys.Stdio.write_out("+ wimlib-imagex split <iso-mnt>/sources/install.wim <boot-mnt>/sources/install.swm 3800 (only if needed)\n")?
+    std.sys.Stdio.write_out("+ write <boot-mnt>/.tunic-swap marker\n")?
+    let efi = tunic.tool.capture_status(Planned { program: "efibootmgr", args: [] })?
+    for num in linux.tunic_swap_numbers(linux.parse_efibootmgr(efi.stdout)) {
+        tunic.tool.exec_planned(Planned { program: "efibootmgr", args: ["-b", num.clone(), "-B"] }, true)?
+    }
+    let loader = if opts.efi.is_empty() { "<detected-efi-loader>" } else { opts.efi.clone() }
+    let create = boot.efibootmgr_create_plan("<disk>", "<part>", label, loader)
+    tunic.tool.exec_planned(create[0].clone(), true)?
+    if !opts.no_bootnext {
+        let bn = boot.efibootmgr_bootnext_plan("<new-entry>")
+        tunic.tool.exec_planned(bn[0].clone(), true)?
+    }
+    tunic.tool.exec_planned(Planned { program: "umount", args: ["<boot-mnt>"] }, true)?
+    tunic.tool.exec_planned(Planned { program: "umount", args: ["<iso-mnt>"] }, true)?
+    tunic.tool.exec_planned(Planned { program: "sync", args: [] }, true)?
+    std.sys.Stdio.write_out("dry run: no changes made\n")?
+    true
+}
+
+/// The live stage flow (tunic-swap.sh cmd_stage steps 1-5). Returns
+/// the process exit code; mounts are cleaned up on every path.
+pub fn stage_live(opts: StageOpts, want_mib: u64, label: str, iso_size: u64) -> u8 needs { tunic.tool.Tool, std.sys.Fs, std.sys.Stdio } {
+    let iso_mnt = ""
+    let boot_mnt = ""
+    try {
+        if tunic.tool.capture(Planned { program: "id", args: ["-u"] })?.trim() != "0" {
+            std.sys.Stdio.eprintln("tunic stage: must run as root\n")
+            return 1
+        }
+        if !std.sys.Fs.exists("/sys/firmware/efi")? {
+            std.sys.Stdio.eprintln("tunic stage: UEFI boot not detected\n")
+            return 1
+        }
+        for tool_name in ["parted", "lsblk", "blkid", "mkfs.vfat", "efibootmgr"] {
+            let probe = tunic.tool.capture_status(Planned { program: "which", args: [tool_name.clone()] })?
+            let ok = match probe.status {
+                .Code { code: 0 } => true
+                _ => false
+            }
+            if !ok {
+                std.sys.Stdio.eprintln("tunic stage: required tool not found: $tool_name\n")
+                return 1
+            }
+        }
+        let target = ""
+        let gap = disk.Gap { start_mib: 0, end_mib: 0, size_mib: 0 }
+        if !opts.partition.is_empty() {
+            target = opts.partition.clone()
+            if !std.sys.Fs.exists(target)? {
+                std.sys.Stdio.eprintln("tunic stage: partition not found: $target\n")
+                return 1
+            }
+            let mnt = tunic.tool.capture_status(Planned { program: "lsblk", args: ["-no", "MOUNTPOINTS", target.clone()] })?
+            if stage.protected_mountpoint(mnt.stdout) {
+                std.sys.Stdio.eprintln("tunic stage: $target is mounted at a protected mountpoint, refusing\n")
+                return 1
+            }
+            let sz = tunic.tool.capture_status(Planned { program: "lsblk", args: ["-bno", "SIZE", target.clone()] })?
+            let bytes = checks.parse_gb(sz.stdout) ?? 0
+            let floor_bytes = ((iso_size + disk.MIB - 1) / disk.MIB + 128) * disk.MIB
+            if bytes > 0 && bytes < floor_bytes {
+                std.sys.Stdio.eprintln("tunic stage: $target is smaller than the ISO plus 128 MiB\n")
+                return 1
+            }
+        } else if !opts.create_on.is_empty() {
+            let out = tunic.tool.capture_status(linux.parted_free_plan(opts.create_on))?
+            gap = disk.largest_gap_at(out.stdout)
+            if gap.size_mib < want_mib {
+                std.sys.Stdio.eprintln("tunic stage: no free gap of $want_mib MiB on ${opts.create_on} (largest: ${gap.size_mib} MiB)\n")
+                return 1
+            }
+            target = "<created-partition>"
+        } else {
+            let blkid = tunic.tool.capture_status(Planned { program: "blkid", args: ["-L", "TUNIC_BOOT"] })?
+            if linux.blkid_device_of(blkid.stdout) is .Some(dev) {
+                target = dev
+            } else {
+                std.sys.Stdio.eprintln("tunic stage: no existing TUNIC_BOOT partition; run 'tunic list-space' or pass --create-on/--partition\n")
+                return 1
+            }
+        }
+        iso_mnt = tunic.tool.capture(Planned { program: "mktemp", args: ["-d", "/tmp/tunic-swap-iso.XXXXXX"] })?.trim().clone()
+        boot_mnt = tunic.tool.capture(Planned { program: "mktemp", args: ["-d", "/tmp/tunic-swap-boot.XXXXXX"] })?.trim().clone()
+        tunic.tool.exec_planned(Planned { program: "mount", args: ["-o", "loop,ro", opts.iso.clone(), iso_mnt.clone()] }, false)?
+        let files = stage.collect_files(iso_mnt)?
+        let bad = stage.oversized_files(files)
+        if !bad.is_empty() {
+            for p in bad {
+                std.sys.Stdio.eprintln("tunic stage: $p exceeds the FAT32 4 GiB file limit\n")
+            }
+            cleanup_mounts(iso_mnt, boot_mnt)
+            return 1
+        }
+        let wim_rel = ""
+        for f in files {
+            if f.path.lower() == "/sources/install.wim" {
+                wim_rel = f.path.clone()
+            }
+        }
+        let wim_split = !wim_rel.is_empty()
+        let loader_rel = ""
+        if !opts.efi.is_empty() {
+            let want = if opts.efi.starts_with("/") { opts.efi.clone() } else { "/${opts.efi}" }
+            if !std.sys.Fs.exists("${iso_mnt}${want}")? {
+                std.sys.Stdio.eprintln("tunic stage: --efi loader not found in ISO: $want\n")
+                cleanup_mounts(iso_mnt, boot_mnt)
+                return 1
+            }
+            loader_rel = want
+        } else {
+            let rel_paths: Vec<str> = []
+            for f in files {
+                rel_paths.push(f.path.clone())
+            }
+            if iso.detect_efi_loader(rel_paths) is .Some(found) {
+                loader_rel = found
+            } else {
+                std.sys.Stdio.eprintln("tunic stage: no UEFI loader found in ISO (use --efi)\n")
+                cleanup_mounts(iso_mnt, boot_mnt)
+                return 1
+            }
+        }
+        if !opts.yes {
+            let what = if target == "<created-partition>" { "create a TUNIC_BOOT partition on ${opts.create_on} and format it FAT32" } else { "format $target as FAT32 (TUNIC_BOOT)" }
+            if !prompt_yes("Stage ${opts.iso}: $what?")? {
+                std.sys.Stdio.eprintln("tunic stage: aborted\n")
+                cleanup_mounts(iso_mnt, boot_mnt)
+                return 1
+            }
+        }
+        if !opts.create_on.is_empty() {
+            let before = tunic.tool.capture(Planned { program: "lsblk", args: ["-lno", "PATH", opts.create_on.clone()] })?
+            tunic.tool.exec_planned(Planned { program: "parted", args: ["-s", opts.create_on.clone(), "mkpart", "TUNIC_BOOT", "fat32", "${gap.start_mib + 1}MiB", "${gap.end_mib}MiB"] }, false)?
+            let _ = tunic.tool.capture_status(Planned { program: "partprobe", args: [opts.create_on.clone()] }) ?? empty_output()
+            let _ = tunic.tool.capture_status(Planned { program: "udevadm", args: ["settle"] }) ?? empty_output()
+            let after = tunic.tool.capture(Planned { program: "lsblk", args: ["-lno", "PATH", opts.create_on.clone()] })?
+            if linux.new_path_line(before, after) is .Some(new_dev) {
+                target = new_dev
+            } else {
+                std.sys.Stdio.eprintln("tunic stage: could not detect the newly created partition\n")
+                cleanup_mounts(iso_mnt, boot_mnt)
+                return 1
+            }
+        }
+        let mounts = tunic.tool.capture_status(Planned { program: "lsblk", args: ["-no", "MOUNTPOINTS", target.clone()] })?
+        if !mounts.stdout.trim().is_empty() {
+            tunic.tool.exec_planned(Planned { program: "umount", args: [target.clone()] }, false)?
+        }
+        tunic.tool.exec_planned(Planned { program: "mkfs.vfat", args: ["-F", "32", "-n", "TUNIC_BOOT", target.clone()] }, false)?
+        let _ = tunic.tool.capture_status(Planned { program: "udevadm", args: ["settle"] }) ?? empty_output()
+        tunic.tool.exec_planned(Planned { program: "mount", args: [target.clone(), boot_mnt.clone()] }, false)?
+        let rsync_probe = tunic.tool.capture_status(Planned { program: "which", args: ["rsync"] })?
+        let have_rsync = match rsync_probe.status {
+            .Code { code: 0 } => true
+            _ => false
+        }
+        if have_rsync {
+            let copy_args = stage.rsync_args()
+            if wim_split {
+                copy_args.push("--exclude=$wim_rel")
+            }
+            copy_args.push("${iso_mnt}/")
+            copy_args.push("${boot_mnt}/")
+            tunic.tool.exec_planned(Planned { program: "rsync", args: copy_args }, false)?
+        } else if wim_split {
+            std.sys.Stdio.eprintln("tunic stage: rsync is required to stage a Windows ISO with a split install.wim\n")
+            cleanup_mounts(iso_mnt, boot_mnt)
+            return 1
+        } else {
+            tunic.tool.exec_planned(Planned { program: "cp", args: ["-rL", "${iso_mnt}/.", "${boot_mnt}/"] }, false)?
+        }
+        if wim_split {
+            let cut = wim_rel.len() - stage.iso_name(wim_rel).len() - 1
+            let parent: view str = wim_rel[0..cut]
+            tunic.tool.exec_planned(Planned { program: "mkdir", args: ["-p", "${boot_mnt}${parent}"] }, false)?
+            tunic.tool.exec_planned(stage.wim_split_plan_at(iso_mnt, boot_mnt, wim_rel), false)?
+        }
+        let stamp = tunic.tool.capture(Planned { program: "date", args: ["-u", "+%Y-%m-%dT%H:%M:%SZ"] })?
+        std.sys.write_text("${boot_mnt}/.tunic-swap", stage.marker_text(stage.iso_name(opts.iso), stamp.trim().clone(), loader_rel, wim_split))?
+        tunic.tool.exec_planned(Planned { program: "sync", args: [] }, false)?
+        let before_efi = tunic.tool.capture_status(Planned { program: "efibootmgr", args: [] })?
+        let before_entries = linux.parse_efibootmgr(before_efi.stdout)
+        let before_nums: Vec<str> = []
+        for e in before_entries {
+            before_nums.push(e.num.clone())
+        }
+        for num in linux.tunic_swap_numbers(before_entries) {
+            tunic.tool.exec_planned(Planned { program: "efibootmgr", args: ["-b", num.clone(), "-B"] }, false)?
+        }
+        let pk = tunic.tool.capture(Planned { program: "lsblk", args: ["-no", "PKNAME,PARTNUM", target.clone()] })?
+        let pk_fields = pk.split_whitespace()
+        if pk_fields.len() < 2 {
+            std.sys.Stdio.eprintln("tunic stage: could not determine disk/partition for $target\n")
+            cleanup_mounts(iso_mnt, boot_mnt)
+            return 1
+        }
+        let disk_dev = "/dev/${pk_fields[0]}"
+        let create_plan = boot.efibootmgr_create_plan(disk_dev, pk_fields[1].clone(), label, loader_rel)
+        tunic.tool.exec_planned(create_plan[0].clone(), false)?
+        let after_efi = tunic.tool.capture_status(Planned { program: "efibootmgr", args: [] })?
+        let after_entries = linux.parse_efibootmgr(after_efi.stdout)
+        let after_nums: Vec<str> = []
+        for e in after_entries {
+            after_nums.push(e.num.clone())
+        }
+        let new_num = ""
+        if boot.new_entry_number(before_nums, after_nums) is .Some(n) {
+            new_num = n
+        } else if linux.tunic_swap_numbers(after_entries).len() > 0 {
+            new_num = linux.tunic_swap_numbers(after_entries)[0].clone()
+        } else {
+            std.sys.Stdio.eprintln("tunic stage: could not determine the new boot entry\n")
+            cleanup_mounts(iso_mnt, boot_mnt)
+            return 1
+        }
+        if !opts.no_bootnext {
+            let bn = boot.efibootmgr_bootnext_plan(new_num)
+            tunic.tool.exec_planned(bn[0].clone(), false)?
+        }
+        cleanup_mounts(iso_mnt, boot_mnt)
+        let _ = tunic.tool.capture_status(Planned { program: "sync", args: [] }) ?? empty_output()
+        std.sys.Stdio.write_out("staged ${opts.iso} on $target (label $label)\n")?
+        if !opts.no_reboot {
+            if opts.yes {
+                std.sys.Stdio.write_out("skipping reboot (--yes does not reboot in the Blood rewrite)\n")?
+            } else if prompt_yes("Reboot now into '$label'?")? {
+                tunic.tool.exec_planned(Planned { program: "reboot", args: [] }, false)?
+            } else {
+                std.sys.Stdio.write_out("not rebooting; run 'sudo reboot' when ready\n")?
+            }
+        }
+        0
+    } catch {
+        std.sys.IoError { path, kind } => {
+            cleanup_mounts(iso_mnt, boot_mnt)
+            std.sys.Stdio.eprintln("tunic stage: i/o error ($kind)\n")
+            1
+        },
+        std.sys.Nonzero { output } => {
+            cleanup_mounts(iso_mnt, boot_mnt)
+            std.sys.Stdio.eprintln("tunic stage: command failed: ${output.stderr}\n")
+            1
+        },
+    }
+}
+
+/// `stage <iso>`: validate, plan (dry run) or execute the staging
+/// of a Linux ISO onto a temporary TUNIC_BOOT partition with a
+/// one-time BootNext entry (tunic-swap.sh cmd_stage).
+pub fn run_stage(args: Vec<str>) -> u8 needs { tunic.tool.Tool, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let opts = parse_stage_args(args)
+        if opts.help {
+            std.sys.Stdio.write_out(usage())?
+            return 0
+        }
+        if !opts.bad.is_empty() {
+            std.sys.Stdio.eprintln("tunic stage: unexpected argument '${opts.bad}'\n")
+            return 2
+        }
+        if opts.iso.is_empty() {
+            std.sys.Stdio.eprintln("usage: tunic stage <iso> [--create-on DISK | --partition DEV] [--size MiB] [--efi PATH] [--no-bootnext] [--no-reboot] [--dry-run] [-y]\n")
+            return 2
+        }
+        if !std.sys.Fs.exists(opts.iso)? {
+            std.sys.Stdio.eprintln("tunic stage: iso not found: ${opts.iso}\n")
+            return 2
+        }
+        if !opts.partition.is_empty() && !opts.create_on.is_empty() {
+            std.sys.Stdio.eprintln("tunic stage: --partition and --create-on are mutually exclusive\n")
+            return 2
+        }
+        let iso_size = std.sys.Fs.stat(opts.iso)?.len
+        let iso_mib_ceil = (iso_size + disk.MIB - 1) / disk.MIB
+        if opts.size_given && opts.size_mib < iso_mib_ceil + 128 {
+            std.sys.Stdio.eprintln("tunic stage: --size ${opts.size_mib} MiB is below the ISO+128 MiB minimum\n")
+            return 2
+        }
+        let want_mib = if opts.size_given { opts.size_mib } else { disk.required_stage_mib(iso_size) }
+        let label = label_or_default(opts)
+        if opts.dry_run {
+            if run_stage_dry(opts, want_mib, label)? {
+                return 0
+            }
+            return 1
+        }
+        stage_live(opts, want_mib, label, iso_size)
+    } catch {
+        std.sys.IoError { .. } => 1,
+        std.sys.Nonzero { .. } => 1,
+    }
+}
+
 /// `list-space`: GPT disks from lsblk, then each disk's free gaps
 /// from parted (tunic-swap.sh cmd_list_space).
 pub fn run_list_space() needs { tunic.tool.Tool, std.sys.Stdio } fails { std.sys.IoError } {
@@ -97,7 +539,7 @@ pub fn run_inspect(root: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sy
 }
 
 pub fn usage() -> str {
-    "tunic - install Linux without USB (Blood rewrite, in progress)\n\nusage: tunic <command>\n\n  plan           print the planned Windows install commands (dry run)\n  list-space     Linux: show GPT disks and free space\n  stage <iso>    Linux: stage an ISO on a TUNIC_BOOT partition (not ported yet)\n  status         show staging partition and boot entries\n  inspect <dir>  classify a mounted or extracted ISO tree\n  cleanup        remove staging partition and boot entries (not ported yet)\n  uninstall      Windows: undo BCD entry and staging (not ported yet)\n  version        print version\n  help           show this text\n"
+    "tunic - install Linux without USB (Blood rewrite, in progress)\n\nusage: tunic <command>\n\n  plan           print the planned Windows install commands (dry run)\n  list-space     Linux: show GPT disks and free space\n  stage <iso>    Linux: stage an ISO on a TUNIC_BOOT partition\n  status         show staging partition and boot entries\n  inspect <dir>  classify a mounted or extracted ISO tree\n  cleanup        remove staging partition and boot entries (not ported yet)\n  uninstall      Windows: undo BCD entry and staging (not ported yet)\n  version        print version\n  help           show this text\n"
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, tunic.tool.Tool } {
@@ -129,7 +571,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, tunic.tool.T
                 std.sys.Stdio.eprintln("usage: tunic inspect <mounted-iso-dir>\n")
                 2
             }
-        } else if cmd == "stage" || cmd == "cleanup" || cmd == "uninstall" {
+        } else if cmd == "stage" || cmd.ends_with(".iso") {
+            run_stage(args.clone())
+        } else if cmd == "cleanup" || cmd == "uninstall" {
             std.sys.Stdio.eprintln("tunic: '$cmd' is not ported yet; try 'tunic plan'\n")
             1
         } else {
@@ -162,6 +606,45 @@ test "install plan disables hibernation, mounts the ESP and ends with BCD export
 test "usage names the commands" {
     assert usage().contains("plan")
     assert usage().contains("stage <iso>")
+}
+
+test "parse_stage_args handles flags and the bare iso shorthand" {
+    let opts = parse_stage_args(["stage", "/x.iso", "--create-on", "/dev/sda", "--dry-run", "-y", "--size", "4096"])
+    assert opts.iso == "/x.iso"
+    assert opts.create_on == "/dev/sda"
+    assert opts.dry_run
+    assert opts.yes
+    assert opts.size_mib == 4096
+    let bare = parse_stage_args(["/y.iso"])
+    assert bare.iso == "/y.iso"
+    let bad = parse_stage_args(["stage", "/x.iso", "--bogus"])
+    assert bad.bad == "--bogus"
+}
+
+test "prompt_yes accepts y and rejects other answers" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("y\n")
+        assert prompt_yes("ok?")?
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("[y/N]")
+    }
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("n\n")
+        assert !prompt_yes("ok?")?
+    }
+}
+
+test "stage dry run prints the plan and changes nothing" {
+    provide { std.sys.MemFs, tunic.tool.Tool.Fake, std.sys.Stdio.Capture } {
+        std.sys.write_text("/test.iso", "x")?
+        let code = run_stage(["stage", "/test.iso", "--create-on", "/dev/sda", "--dry-run"])
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("dry run: stage /test.iso")
+        assert out.contains("mkpart")
+        assert out.contains("--create")
+        assert out.contains("efibootmgr -b 0002 -B")
+        assert out.ends_with("dry run: no changes made\n")
+    }
 }
 
 test "list-space prints gpt disks and gaps through the fake" {

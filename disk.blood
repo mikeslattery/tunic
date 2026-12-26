@@ -106,24 +106,42 @@ pub fn mib_size(field: str) -> u64 {
     }
 }
 
-/// Largest free-space size in MiB in `parted -s -m unit MiB
-/// print free` machine output, 0 if none. Free entries carry
-/// "free" in the field after size (with a trailing ";"), as in
-/// tunic-swap.sh find_free_gap; lines are num:start:end:size:rest.
-pub fn largest_gap_mib(parted_text: str) -> u64 {
-    let best = 0
+/// One free gap from parted machine output, in MiB. All-zero
+/// when the output has no usable free entry.
+pub struct Gap {
+    start_mib: u64,
+    end_mib: u64,
+    size_mib: u64,
+}
+
+/// Largest free gap in `parted -s -m unit MiB print free` machine
+/// output (tunic-swap.sh find_free_gap): lines are
+/// num:start:end:size:rest, free entries carry "free" in the
+/// field after size (with a trailing ";") or in the start field,
+/// and the entry number must be numeric.
+pub fn largest_gap_at(parted_text: str) -> Gap {
+    let best = Gap { start_mib: 0, end_mib: 0, size_mib: 0 }
     for line in parted_text.lines() {
         let fields = line.split(":")
         if fields.len() >= 5 {
-            if fields[4].starts_with("free") || fields[1].contains("free") {
+            let numeric = try { std.num.parse_u64(fields[0])?; true } catch {
+                std.Malformed { .. } => false,
+                std.Overflow { .. } => false,
+            }
+            if numeric && (fields[4].starts_with("free") || fields[1].contains("free")) {
                 let size = mib_size(fields[3])
-                if size > best {
-                    best = size
+                if size > best.size_mib {
+                    best = Gap { start_mib: mib_size(fields[1]), end_mib: mib_size(fields[2]), size_mib: size }
                 }
             }
         }
     }
     best
+}
+
+/// Largest free-space size in MiB in parted machine output, 0 if none.
+pub fn largest_gap_mib(parted_text: str) -> u64 {
+    largest_gap_at(parted_text).size_mib
 }
 
 test "gap_after ends at the next partition" {
@@ -182,4 +200,14 @@ test "largest_gap_mib returns the bigger free entry" {
 test "largest_gap_mib is 0 without free entries" {
     assert largest_gap_mib("") == 0
     assert largest_gap_mib("BYT;\n/dev/sda:51200MiB:scsi:512:512:gpt:ATA DISK:;\n1:1049MiB:2048MiB:999MiB:fat32:EFI System:boot, esp;\n") == 0
+}
+
+test "largest_gap_at reports start, end and size of the biggest gap" {
+    let text = "BYT;\n/dev/sda:51200MiB:scsi:512:512:gpt:ATA DISK:;\n1:1MiB:1049MiB:1048MiB:free;\n2:1049MiB:2048MiB:999MiB:fat32:EFI System:boot, esp;\n4:40960MiB:51200MiB:10240MiB:free;\n"
+    let gap = largest_gap_at(text)
+    assert gap.start_mib == 40960
+    assert gap.end_mib == 51200
+    assert gap.size_mib == 10240
+    let none = largest_gap_at("")
+    assert none.size_mib == 0
 }

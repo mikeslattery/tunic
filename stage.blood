@@ -61,6 +61,87 @@ pub fn rsync_args() -> Vec<str> {
     ]
 }
 
+/// Final path component (after the last `/` or `\`).
+pub fn iso_name(path: str) -> str {
+    let last: u64 = 0
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            last = i + 1
+        }
+        i += 1
+    }
+    let name: view str = path[last..]
+    name.to_owned()
+}
+
+/// `iso_name` without its last extension ("Mint.iso" -> "Mint").
+pub fn iso_stem(path: str) -> str {
+    let name = iso_name(path)
+    let dot: u64 = 0
+    let i: u64 = 0
+    while i < name.len() {
+        if name.byte(i) == '.' {
+            dot = i
+        }
+        i += 1
+    }
+    if dot > 0 {
+        let stem: view str = name[0..dot]
+        stem.to_owned()
+    } else {
+        name
+    }
+}
+
+/// Default efibootmgr label for an ISO (tunic-swap.sh:462).
+pub fn default_label(iso_path: str) -> str {
+    "Tunic Swap (${iso_stem(iso_path)})"
+}
+
+/// True iff lsblk MOUNTPOINTS output lists a mountpoint tunic-swap.sh
+/// refuses to format over (sh:124-140 protected list).
+pub fn protected_mountpoint(text: str) -> bool {
+    for token in text.split_whitespace() {
+        if token == "/" || token == "/boot" || token == "/boot/efi" || token == "/efi" || token == "/home" || token == "/usr" || token == "/var" || token == "/etc" {
+            return true
+        }
+    }
+    false
+}
+
+/// The wimlib-imagex split with explicit roots (sh:615): source is
+/// `<iso_root><rel>`, destination is the same relative path under
+/// `<boot_root>` with install.swm, chunk 3800 MiB.
+pub fn wim_split_plan_at(iso_root: str, boot_root: str, rel: str) -> tunic.Planned {
+    let dest_rel = rel.replace("install.wim", "install.swm")
+    tunic.Planned { program: "wimlib-imagex", args: ["split", "${iso_root}${rel}", "${boot_root}${dest_rel}", "3800"] }
+}
+
+/// Every file under `root` (no trailing slash) as root-relative
+/// paths with byte sizes, for the FAT32/WIM checks. Symlinked
+/// directories are not followed.
+pub fn collect_files(root: str) -> Vec<FileEnt> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<FileEnt> = []
+    let dirs: Vec<str> = [root.clone()]
+    let i: u64 = 0
+    while i < dirs.len() {
+        let dir = dirs[i].clone()
+        i += 1
+        for entry in std.sys.Fs.list(dir)? {
+            let path = "$dir/${entry.name}"
+            if entry.kind is .Dir {
+                dirs.push(path.clone())
+            } else {
+                let rel: view str = path[root.len()..]
+                out.push(FileEnt { path: rel.to_owned(), size: std.sys.Fs.stat(path)?.len })
+            }
+        }
+    }
+    out
+}
+
 test "oversized_files flags regular files over the FAT32 limit, in order" {
     let files: Vec<FileEnt> = [
         FileEnt { path: "/big.bin", size: 4294967296 },
@@ -110,4 +191,44 @@ test "marker_text matches the shell marker format" {
 
 test "wim_split_plan renders the wimlib-imagex split command" {
     assert tunic.render(wim_split_plan("/sources/install.wim")) == "wimlib-imagex split /sources/install.wim /sources/install.swm 3800"
+}
+
+test "iso_name, iso_stem and default_label" {
+    assert iso_name("/home/u/Downloads/linuxmint-27.iso") == "linuxmint-27.iso"
+    assert iso_name("C:\\isos\\Fedora.iso") == "Fedora.iso"
+    assert iso_stem("/x/linuxmint-27.iso") == "linuxmint-27"
+    assert iso_stem("/x/noext") == "noext"
+    assert default_label("/x/linuxmint-27.iso") == "Tunic Swap (linuxmint-27)"
+}
+
+test "protected_mountpoint recognises the protected list" {
+    assert protected_mountpoint(" /boot/efi\n")
+    assert protected_mountpoint("/\n")
+    assert !protected_mountpoint("/mnt/scratch\n")
+    assert !protected_mountpoint("")
+}
+
+test "wim_split_plan_at joins both roots" {
+    assert tunic.render(wim_split_plan_at("/mnt/iso", "/mnt/boot", "/sources/install.wim")) == "wimlib-imagex split /mnt/iso/sources/install.wim /mnt/boot/sources/install.swm 3800"
+}
+
+test "collect_files lists relative paths with sizes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/iso/EFI/BOOT")?
+        std.sys.write_text("/iso/EFI/BOOT/BOOTX64.EFI", "abc")?
+        std.sys.write_text("/iso/readme.txt", "hello")?
+        let files = collect_files("/iso")?
+        assert files.len() == 2
+        let found = false
+        for f in files {
+            if f.path == "/EFI/BOOT/BOOTX64.EFI" {
+                found = true
+                assert f.size == 3
+            }
+            if f.path == "/readme.txt" {
+                assert f.size == 5
+            }
+        }
+        assert found
+    }
 }

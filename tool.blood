@@ -41,6 +41,54 @@ pub fn canned(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError, s
             stdout: "Boot0001* Ubuntu\nBoot0002  Tunic Swap (fedora)\nBootCurrent: 0001\nBootNext: 0002\nBootOrder: 0001,0002\n",
             stderr: "",
         }
+    } else if prog == "mktemp" {
+        std.sys.Output {
+            status: .Code { code: 0 },
+            stdout: "/tmp/tunic-stage-test\n",
+            stderr: "",
+        }
+    } else if prog == "date" {
+        std.sys.Output {
+            status: .Code { code: 0 },
+            stdout: "2026-12-25T00:00:00Z\n",
+            stderr: "",
+        }
+    } else if prog == "which" {
+        std.sys.Output {
+            status: .Code { code: 0 },
+            stdout: "/usr/bin/rsync\n",
+            stderr: "",
+        }
+    } else if prog == "id" {
+        std.sys.Output {
+            status: .Code { code: 0 },
+            stdout: "0\n",
+            stderr: "",
+        }
+    } else if prog == "lsblk" && cmd.args.contains("PKNAME,PARTNUM") {
+        std.sys.Output {
+            status: .Code { code: 0 },
+            stdout: "sda 1\n",
+            stderr: "",
+        }
+    } else if prog == "lsblk" && cmd.args.contains("-bno") {
+        std.sys.Output {
+            status: .Code { code: 0 },
+            stdout: "1073741824\n",
+            stderr: "",
+        }
+    } else if prog == "lsblk" && cmd.args.contains("MOUNTPOINTS") {
+        std.sys.Output {
+            status: .Code { code: 0 },
+            stdout: "\n",
+            stderr: "",
+        }
+    } else if prog == "lsblk" && (cmd.args.contains("-no") || cmd.args.contains("-lno")) && cmd.args.contains("PATH") {
+        std.sys.Output {
+            status: .Code { code: 0 },
+            stdout: "/dev/sda\n/dev/sda1\n/dev/sda2\n",
+            stderr: "",
+        }
     } else if prog == "lsblk" && cmd.args.contains("NAME,TYPE,PTTYPE") {
         std.sys.Output {
             status: .Code { code: 0 },
