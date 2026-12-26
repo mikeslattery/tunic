@@ -1,0 +1,135 @@
+namespace tunic.checks
+
+/// Mirror of tunic.ps1 `initData`: lowercase the raw username, keep only
+/// `[a-z0-9_-]`, and fall back to `"user"` when the result is empty or
+/// starts with a digit or '-'.
+pub fn sanitize_username(raw: str) -> str {
+    let lowered = raw.lower()
+    let out = ""
+    for c in lowered.chars() {
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+            out.push_char(c)
+        }
+    }
+    if out.is_empty() {
+        "user"
+    } else {
+        let first = out.byte(0)
+        if (first >= '0' && first <= '9') || first == '-' {
+            "user"
+        } else {
+            out
+        }
+    }
+}
+
+/// Mirror of tunic.ps1 `Get-MinLinuxGBForSelectedDistro`: a local Fedora
+/// ISO needs at least 20 GB and at least the staging size (in GB) plus
+/// 15 GB; a non-local Fedora needs 20 GB; anything else needs 15 GB.
+pub fn min_linux_gb(family: str, local_fedora: bool, staging_gb: u64) -> u64 {
+    if family == "fedora-live" || family == "fedora-installer" {
+        if local_fedora {
+            let want = staging_gb + 15
+            if want > 20 { want } else { 20 }
+        } else {
+            20
+        }
+    } else {
+        15
+    }
+}
+
+/// Parse a whole-number GB size, ignoring surrounding whitespace.
+pub fn parse_gb(text: str) -> Option<u64> {
+    let t = text.trim()
+    if t.is_empty() {
+        .None
+    } else {
+        try { .Some(std.num.parse_u64(t)?) } catch { std.Malformed { .. } => .None, std.Overflow {} => .None }
+    }
+}
+
+/// First credential problem, mirroring tunic.ps1 `checkFields` order
+/// (credentials at ps1:1403-1417 before the disclaimer at 1419-1424):
+/// a password is required when credentials are needed, the two
+/// password entries must match, and the disclaimer must be agreed
+/// to. "" when OK.
+pub fn credential_error(password: str, password2: str, need_creds: bool, disclaimer: bool) -> str {
+    if need_creds && password.is_empty() {
+        "Password required."
+    } else if need_creds && password != password2 {
+        "Passwords don't match."
+    } else if !disclaimer {
+        "You must agree to the disclaimer to continue."
+    } else {
+        ""
+    }
+}
+
+/// "" when `chosen_gb` is within [min_gb, max_gb], else the bound violated.
+pub fn size_error(chosen_gb: u64, min_gb: u64, max_gb: u64) -> str {
+    if chosen_gb < min_gb {
+        "Selected Linux configuration requires at least $min_gb GB."
+    } else if chosen_gb > max_gb {
+        "Not enough available space: Linux size must be at most $max_gb GB."
+    } else {
+        ""
+    }
+}
+
+test "sanitize_username lowercases and drops other characters" {
+    assert sanitize_username("John.Doe!") == "johndoe"
+    assert sanitize_username("Jane_Doe-2") == "jane_doe-2"
+}
+
+test "sanitize_username falls back to user" {
+    assert sanitize_username("9lives") == "user"
+    assert sanitize_username("") == "user"
+    assert sanitize_username("-x") == "user"
+}
+
+test "parse_gb parses a trimmed whole number" {
+    assert parse_gb(" 20 ") == .Some(20)
+}
+
+test "parse_gb rejects junk and empty text" {
+    assert parse_gb("abc") == .None
+    assert parse_gb("") == .None
+    assert parse_gb("   ") == .None
+}
+
+test "min_linux_gb for a local Fedora ISO needs staging plus 15 GB" {
+    assert min_linux_gb("fedora-live", true, 10) == 25
+    assert min_linux_gb("fedora-installer", true, 2) == 20
+}
+
+test "min_linux_gb for a non-local Fedora ISO is 20 GB" {
+    assert min_linux_gb("fedora-live", false, 10) == 20
+}
+
+test "min_linux_gb for anything else is 15 GB" {
+    assert min_linux_gb("ubuntu", true, 10) == 15
+    assert min_linux_gb("ubuntu", false, 10) == 15
+}
+
+test "credential_error names the first problem" {
+    assert credential_error("pw", "pw", true, false) == "You must agree to the disclaimer to continue."
+    assert credential_error("", "", true, true) == "Password required."
+    assert credential_error("pw", "pw2", true, true) == "Passwords don't match."
+}
+
+test "credential_error is empty when the fields are acceptable" {
+    assert credential_error("pw", "pw", true, true) == ""
+    assert credential_error("", "", false, true) == ""
+}
+
+test "size_error names the violated bound" {
+    assert size_error(10, 20, 100) == "Selected Linux configuration requires at least 20 GB."
+    assert size_error(200, 20, 100) == "Not enough available space: Linux size must be at most 100 GB."
+}
+
+test "size_error is empty inside the bounds" {
+    assert size_error(50, 20, 100) == ""
+    assert size_error(20, 20, 100) == ""
+    assert size_error(100, 20, 100) == ""
+}

@@ -1,0 +1,205 @@
+namespace tunic.iso
+
+/// One local ISO file found on disk.
+pub struct IsoEntry {
+    name: str,
+    path: str,
+    size_bytes: u64,
+}
+
+/// Lowercase `s` with every backslash turned into a forward slash, for Windows path keys.
+pub fn lower_slash(s: str) -> str {
+    s.replace("\\", "/").lower()
+}
+
+/// Case-insensitive equality.
+pub fn eq_icase(a: str, b: str) -> bool {
+    a.lower() == b.lower()
+}
+
+/// Case-insensitive substring test.
+pub fn contains_icase(haystack: str, needle: str) -> bool {
+    haystack.lower().contains(needle.lower())
+}
+
+/// Case-insensitive suffix test.
+pub fn ends_icase(s: str, suffix: str) -> bool {
+    s.lower().ends_with(suffix.lower())
+}
+
+/// Dedupe directory paths case-insensitively, keeping the first occurrence and its order.
+pub fn dedupe_dirs(dirs: Vec<str>) -> Vec<str> {
+    let seen: Map<str, bool> = Map.new()
+    let out: Vec<str> = []
+    for d in dirs {
+        let key = lower_slash(d)
+        if !seen.contains_str(key) {
+            seen.insert(key, true)
+            out.push(d.clone())
+        }
+    }
+    out
+}
+
+/// Stable partition: entries whose name contains "fedora" (any case) first.
+pub fn fedora_first(entries: Vec<IsoEntry>) -> Vec<IsoEntry> {
+    let fedora: Vec<IsoEntry> = []
+    let rest: Vec<IsoEntry> = []
+    for e in entries {
+        if contains_icase(e.name, "fedora") {
+            fedora.push(e.clone())
+        } else {
+            rest.push(e.clone())
+        }
+    }
+    for e in rest {
+        fedora.push(e.clone())
+    }
+    fedora
+}
+
+/// Facts probed from one mounted ISO, as plain data.
+pub struct IsoProbe {
+    has_casper_vmlinuz: bool,
+    has_live_squashfs: bool,
+    has_install_img: bool,
+    has_discinfo: bool,
+    boot_args: str,
+    label: str,
+}
+
+/// Classify an ISO into casper, fedora-live, fedora-installer, or unknown.
+pub fn classify(p: IsoProbe) -> str {
+    let live = p.has_live_squashfs || p.boot_args.contains("rd.live.image") || p.boot_args.contains("root=live:") || p.label.contains("Live") || p.label.contains("WS-Live") || p.label.contains("KDE")
+    let installer = p.has_install_img || p.boot_args.contains("inst.stage2") || p.label.contains("Fedora") || p.has_discinfo
+    if p.has_casper_vmlinuz {
+        "casper"
+    } else if live {
+        "fedora-live"
+    } else if installer {
+        "fedora-installer"
+    } else {
+        "unknown"
+    }
+}
+
+/// First known EFI loader among `paths`, in candidate order, matched case-insensitively.
+/// Falls back to the first `.efi` path under an EFI directory, else `.None`.
+pub fn detect_efi_loader(paths: Vec<str>) -> Option<str> {
+    let candidates: Vec<str> = [
+        "/EFI/BOOT/BOOTX64.EFI",
+        "/EFI/BOOT/SHIMX64.EFI",
+        "/EFI/BOOT/GRUBX64.EFI",
+        "/EFI/FEDORA/SHIMX64.EFI",
+        "/EFI/UBUNTU/SHIMX64.EFI",
+        "/EFI/DEBIAN/SHIMX64.EFI",
+        "/EFI/ARCH/GRUBX64.EFI",
+    ]
+    for cand in candidates {
+        for p in paths {
+            if ends_icase(p.replace("\\", "/"), cand) {
+                return .Some(p.clone())
+            }
+        }
+    }
+    for p in paths {
+        let key = lower_slash(p)
+        if key.ends_with(".efi") && key.contains("/efi/") {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+test "case-insensitive helpers compare ignoring case" {
+    assert eq_icase("Fedora", "fedora")
+    assert eq_icase("a/b", "A/B")
+    assert !eq_icase("fedora", "ubuntu")
+    assert contains_icase("Fedora-WS-Live.iso", "fedora")
+    assert contains_icase("Fedora-WS-Live.iso", "LIVE")
+    assert !contains_icase("ubuntu.iso", "fedora")
+    assert ends_icase("/EFI/BOOT/BOOTX64.EFI", "bootx64.efi")
+    assert ends_icase("shimx64.efi", ".EFI")
+    assert !ends_icase("grub.cfg", ".efi")
+}
+
+test "dedupe_dirs drops later case variants and keeps first occurrence order" {
+    let out = dedupe_dirs(["C:\\Iso", "c:\\iso", "D:\\Downloads", "C:/ISO", "d:\\downloads"])
+    assert out.len() == 2 && out[0] == "C:\\Iso" && out[1] == "D:\\Downloads"
+    assert dedupe_dirs([]).len() == 0
+}
+
+test "fedora_first puts fedora entries first in stable order" {
+    let entries: Vec<IsoEntry> = [
+        IsoEntry { name: "ubuntu.iso", path: "/ubuntu.iso", size_bytes: 1 },
+        IsoEntry { name: "Fedora-WS-Live.iso", path: "/fedora-live.iso", size_bytes: 2 },
+        IsoEntry { name: "debian.iso", path: "/debian.iso", size_bytes: 3 },
+        IsoEntry { name: "FEDORA-Everything.iso", path: "/fedora-everything.iso", size_bytes: 4 },
+    ]
+    let out = fedora_first(entries)
+    assert out.len() == 4 && out[0].name == "Fedora-WS-Live.iso" && out[1].name == "FEDORA-Everything.iso" && out[2].name == "ubuntu.iso" && out[3].name == "debian.iso"
+}
+
+test "classify returns casper when a casper vmlinuz is present" {
+    assert classify(IsoProbe { has_casper_vmlinuz: true, has_live_squashfs: true, has_install_img: true, has_discinfo: true, boot_args: "rd.live.image inst.stage2", label: "Fedora Live" }) == "casper"
+}
+
+test "classify returns fedora-live from squashfs, boot args, or label" {
+    assert classify(IsoProbe { has_casper_vmlinuz: false, has_live_squashfs: true, has_install_img: false, has_discinfo: false, boot_args: "", label: "" }) == "fedora-live"
+    assert classify(IsoProbe { has_casper_vmlinuz: false, has_live_squashfs: false, has_install_img: true, has_discinfo: false, boot_args: "linux /vmlinuz rd.live.image", label: "" }) == "fedora-live"
+    assert classify(IsoProbe { has_casper_vmlinuz: false, has_live_squashfs: false, has_install_img: false, has_discinfo: false, boot_args: "root=live:CDLABEL=Fedora-WS-Live", label: "" }) == "fedora-live"
+    assert classify(IsoProbe { has_casper_vmlinuz: false, has_live_squashfs: false, has_install_img: true, has_discinfo: false, boot_args: "", label: "Fedora-KDE-Live" }) == "fedora-live"
+}
+
+test "classify returns fedora-installer from install image, boot args, label, or discinfo" {
+    assert classify(IsoProbe { has_casper_vmlinuz: false, has_live_squashfs: false, has_install_img: true, has_discinfo: false, boot_args: "", label: "" }) == "fedora-installer"
+    assert classify(IsoProbe { has_casper_vmlinuz: false, has_live_squashfs: false, has_install_img: false, has_discinfo: false, boot_args: "inst.stage2=hd:LABEL=Fedora-WS", label: "" }) == "fedora-installer"
+    assert classify(IsoProbe { has_casper_vmlinuz: false, has_live_squashfs: false, has_install_img: false, has_discinfo: false, boot_args: "", label: "Fedora-WS-x86_64" }) == "fedora-installer"
+    assert classify(IsoProbe { has_casper_vmlinuz: false, has_live_squashfs: false, has_install_img: false, has_discinfo: true, boot_args: "", label: "" }) == "fedora-installer"
+}
+
+test "classify returns unknown when nothing matches" {
+    assert classify(IsoProbe { has_casper_vmlinuz: false, has_live_squashfs: false, has_install_img: false, has_discinfo: false, boot_args: "", label: "" }) == "unknown"
+    assert classify(IsoProbe { has_casper_vmlinuz: false, has_live_squashfs: false, has_install_img: false, has_discinfo: false, boot_args: "quiet", label: "Ubuntu" }) == "unknown"
+}
+
+test "detect_efi_loader prefers BOOTX64.EFI over a shim earlier in the list" {
+    assert match detect_efi_loader(["/EFI/BOOT/SHIMX64.EFI", "/EFI/BOOT/BOOTX64.EFI"]) {
+        .Some(v) => v == "/EFI/BOOT/BOOTX64.EFI"
+        .None => false
+    }
+}
+
+test "detect_efi_loader matches case-insensitively and returns the original path" {
+    assert match detect_efi_loader(["\\efi\\boot\\shimx64.efi"]) {
+        .Some(v) => v == "\\efi\\boot\\shimx64.efi"
+        .None => false
+    }
+    assert match detect_efi_loader(["/EFI/ubuntu/grubx64.efi", "/EFI/fedora/shimx64.efi"]) {
+        .Some(v) => v == "/EFI/fedora/shimx64.efi"
+        .None => false
+    }
+}
+
+test "detect_efi_loader falls back to the first efi file under an EFI directory" {
+    assert match detect_efi_loader(["/other/tool.efi", "/EFI/Microsoft/Boot/memtest.efi", "/EFI/BOOT/grub.cfg"]) {
+        .Some(v) => v == "/EFI/Microsoft/Boot/memtest.efi"
+        .None => false
+    }
+    assert match detect_efi_loader(["/other/tool.efi", "\\EFI\\custom\\loader.efi"]) {
+        .Some(v) => v == "\\EFI\\custom\\loader.efi"
+        .None => false
+    }
+}
+
+test "detect_efi_loader returns None on empty or unmatched paths" {
+    let empty: Vec<str> = []
+    assert match detect_efi_loader(empty) {
+        .Some(_) => false
+        .None => true
+    }
+    assert match detect_efi_loader(["/readme.txt", "/other/tool.efi"]) {
+        .Some(_) => false
+        .None => true
+    }
+}

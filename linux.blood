@@ -1,0 +1,166 @@
+namespace tunic.linux
+
+/// One UEFI boot entry parsed from `efibootmgr` output: the 4 hex
+/// digits after `Boot`, the entry label, and whether it is active
+/// (the `*` right after the number).
+pub struct BootEnt { num: str, label: str, active: bool }
+
+/// Parse `efibootmgr` output into boot entries. A line is an entry
+/// iff it starts with `Boot` followed by 4 hex chars; `BootCurrent:`,
+/// `BootNext:` and `BootOrder:` lines are skipped, as is any other
+/// line that does not match.
+pub fn parse_efibootmgr(text: str) -> Vec<BootEnt> {
+    let out: Vec<BootEnt> = []
+    for line in text.lines() {
+        if line.len() < 8 { continue }
+        if !line.starts_with("Boot") { continue }
+        if std.text.is_ascii_hexdigit(line.byte(4)) && std.text.is_ascii_hexdigit(line.byte(5)) && std.text.is_ascii_hexdigit(line.byte(6)) && std.text.is_ascii_hexdigit(line.byte(7)) {
+            let active = line.len() > 8 && line.byte(8) == '*'
+            let start = if active { 9 } else { 8 }
+            let num_view: view str = line[4..8]
+            let label_view: view str = line[start..]
+            out.push(BootEnt { num: num_view.to_owned(), label: label_view.to_owned().trim(), active })
+        }
+    }
+    out
+}
+
+/// The value after `BootNext: ` on its line, trimmed, or `.None`
+/// when there is no such line (or its value is empty).
+pub fn bootnext_of(text: str) -> Option<str> {
+    for line in text.lines() {
+        if line.starts_with("BootNext:") {
+            let idx = line.find_sub_in(0, line.len(), ":") ?? 0
+            let start = idx + 1
+            let rest: view str = line[start..]
+            let value = rest.to_owned().trim()
+            if value.is_empty() {
+                return .None
+            }
+            return .Some(value)
+        }
+    }
+    .None
+}
+
+/// Numbers of entries whose label starts with `Tunic Swap`
+/// (the `find_tunic_boot_entries` grep in tunic-swap.sh).
+pub fn tunic_swap_numbers(entries: Vec<BootEnt>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in entries {
+        if e.label.starts_with("Tunic Swap") {
+            out.push(e.num.clone())
+        }
+    }
+    out
+}
+
+/// Device for `blkid -L TUNIC_BOOT` output like
+/// `/dev/sdb1: LABEL="TUNIC_BOOT" UUID="..." TYPE="vfat"`: the part
+/// before the first `:`, trimmed. `.None` for empty input.
+pub fn blkid_device_of(text: str) -> Option<str> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let idx = trimmed.find_sub_in(0, trimmed.len(), ":") ?? trimmed.len()
+    let head: view str = trimmed[0..idx]
+    let device = head.to_owned().trim()
+    if device.is_empty() { .None } else { .Some(device) }
+}
+
+/// Names of GPT disks from `lsblk -dno NAME,TYPE,PTTYPE` output
+/// (whitespace-separated NAME TYPE PTTYPE, one disk per line).
+pub fn gpt_disks(lsblk_text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in lsblk_text.lines() {
+        let fields = line.split_whitespace()
+        if fields.len() >= 3 {
+            if fields[1] == "disk" && fields[2] == "gpt" {
+                out.push(fields[0].clone())
+            }
+        }
+    }
+    out
+}
+
+/// First `list-space` step only: list disks and their partition
+/// table types. The per-disk `parted ... print free` steps need the
+/// disk name at runtime, so the executor generates them with
+/// `parted_free_plan` after parsing this output with `gpt_disks`.
+pub fn list_space_plan() -> Vec<tunic.Planned> {
+    [tunic.Planned { program: "lsblk", args: ["-dno", "NAME,TYPE,PTTYPE"] }]
+}
+
+/// `parted -s <disk> unit MiB print free` for one disk (the caller
+/// passes the device path, as in tunic-swap.sh's `cmd_list_space`).
+pub fn parted_free_plan(disk: str) -> tunic.Planned {
+    tunic.Planned { program: "parted", args: ["-s", disk.clone(), "unit", "MiB", "print", "free"] }
+}
+
+/// The `status` probes from tunic-swap.sh, without their runtime
+/// wiring: `blkid` finds the TUNIC_BOOT device (parsed with
+/// `blkid_device_of`; the shell then passes it to the `lsblk` probe,
+/// which the executor may append), and one `efibootmgr` run serves
+/// both the boot-entry and the BootNext/BootCurrent sections.
+pub fn status_plan() -> Vec<tunic.Planned> {
+    [
+        tunic.Planned { program: "blkid", args: ["-L", "TUNIC_BOOT"] },
+        tunic.Planned { program: "efibootmgr", args: [] },
+        tunic.Planned { program: "lsblk", args: ["-o", "NAME,PATH,SIZE,FSTYPE,LABEL,UUID,MOUNTPOINTS"] },
+    ]
+}
+
+test "parse_efibootmgr parses entries, trims labels, skips BootOrder" {
+    let entries = parse_efibootmgr("BootOrder: 0002,0001\nBoot0001* Ubuntu\nBoot0002  Tunic Swap (fedora)\nBoot0003  Windows Boot Manager\n")
+    assert entries.len() == 3
+    assert entries[0].num == "0001"
+    assert entries[0].active
+    assert entries[0].label == "Ubuntu"
+    assert entries[1].num == "0002"
+    assert !entries[1].active
+    assert entries[1].label == "Tunic Swap (fedora)"
+    assert entries[2].num == "0003"
+    assert !entries[2].active
+    assert entries[2].label == "Windows Boot Manager"
+}
+
+test "bootnext_of reads the BootNext value and misses cleanly" {
+    assert bootnext_of("BootCurrent: 0001\nBootNext: 0002\nBootOrder: 0002,0001\n") == .Some("0002")
+    assert bootnext_of("BootCurrent: 0001\nBootOrder: 0001\n") == .None
+}
+
+test "tunic_swap_numbers picks the Tunic Swap entries" {
+    let entries = parse_efibootmgr("Boot0001* Ubuntu\nBoot0002  Tunic Swap (fedora)\n")
+    let nums = tunic_swap_numbers(entries)
+    assert nums.len() == 1
+    assert nums[0] == "0002"
+}
+
+test "blkid_device_of extracts the device and rejects empty input" {
+    assert blkid_device_of("/dev/sdb1: LABEL=\"TUNIC_BOOT\" UUID=\"1234-ABCD\" TYPE=\"vfat\"\n") == .Some("/dev/sdb1")
+    assert blkid_device_of("") == .None
+}
+
+test "gpt_disks keeps only GPT disks" {
+    let disks = gpt_disks("sda disk gpt\nsda1 part vfat\nsdb disk dos\n")
+    assert disks.len() == 1
+    assert disks[0] == "sda"
+}
+
+test "plans mirror the lsblk, parted, blkid and efibootmgr probes" {
+    let space = list_space_plan()
+    assert space.len() == 1
+    assert space[0].program == "lsblk"
+    assert space[0].args[0] == "-dno"
+    assert space[0].args[1] == "NAME,TYPE,PTTYPE"
+    let parted = parted_free_plan("/dev/sda")
+    assert parted.program == "parted"
+    assert parted.args[1] == "/dev/sda"
+    assert parted.args[5] == "free"
+    let status = status_plan()
+    assert status.len() == 3
+    assert status[0].program == "blkid"
+    assert status[1].program == "efibootmgr"
+    assert status[2].program == "lsblk"
+}

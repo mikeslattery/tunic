@@ -1,0 +1,113 @@
+namespace tunic.stage
+
+/// One file found under the ISO root, with its size in bytes.
+/// `path` is the ISO-relative path (leading `/`, as in tunic-swap.sh).
+pub struct FileEnt {
+    path: str,
+    size: u64,
+}
+
+/// Paths larger than FAT32's 4 GiB limit (tunic-swap.sh:19,
+/// `FAT32_MAX_FILE_BYTES=4294967295`), in input order, excluding
+/// `/sources/install.wim` matched case-insensitively (sh:399,403:
+/// `rel_lower="${rel,,}"`). A file at exactly the limit is fine.
+/// std has no `to_lowercase`, but `std.text.lower` (std.sig:6664) does.
+pub fn oversized_files(files: Vec<FileEnt>) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in files {
+        if f.size > 4294967295 && std.text.lower(f.path) != "/sources/install.wim" {
+            out.push(f.path.clone())
+        }
+    }
+    out
+}
+
+/// True iff the oversized install.wim is present and must be split
+/// (case-insensitive path match, as in oversized_files).
+pub fn needs_wim_split(files: Vec<FileEnt>) -> bool {
+    for f in files {
+        if f.size > 4294967295 && std.text.lower(f.path) == "/sources/install.wim" {
+            return true
+        }
+    }
+    false
+}
+
+/// The wimlib-imagex split command (tunic-swap.sh:615): source is the
+/// wim path, destination is `install.swm` alongside it (sh writes
+/// `${BOOT_MNT}/${wim_dir}/install.swm`, and this single-path form keeps
+/// the wim's own directory), chunk size 3800 MiB (sh:20).
+pub fn wim_split_plan(wim_path: str) -> tunic.Planned {
+    let swm_path = wim_path.replace("install.wim", "install.swm")
+    tunic.Planned { program: "wimlib-imagex", args: ["split", wim_path.clone(), swm_path, "3800"] }
+}
+
+/// The `.tunic-swap` marker file contents (tunic-swap.sh:625-630),
+/// with `wim_split=yes` or `wim_split=no` as sh writes them (sh:629).
+pub fn marker_text(iso_name: str, created_at: str, efi_loader: str, wim_split: bool) -> str {
+    let split = if wim_split { "yes" } else { "no" }
+    "iso=${iso_name}\ncreated_at=${created_at}\nefi_loader=${efi_loader}\nwim_split=$split\n"
+}
+
+/// The exact rsync flags of the copy step (tunic-swap.sh:599,618).
+pub fn rsync_args() -> Vec<str> {
+    [
+        "-rtL",
+        "--no-perms",
+        "--no-owner",
+        "--no-group",
+        "--modify-window=1",
+        "--info=progress2",
+    ]
+}
+
+test "oversized_files flags regular files over the FAT32 limit, in order" {
+    let files: Vec<FileEnt> = [
+        FileEnt { path: "/big.bin", size: 4294967296 },
+        FileEnt { path: "/exact.bin", size: 4294967295 },
+        FileEnt { path: "/also-big.bin", size: 4294967297 },
+    ]
+    let out = oversized_files(files)
+    assert out.len() == 2
+    assert out[0] == "/big.bin"
+    assert out[1] == "/also-big.bin"
+}
+
+test "install.wim at exactly the FAT32 limit is not oversized and needs no split" {
+    let files: Vec<FileEnt> = [
+        FileEnt { path: "/sources/install.wim", size: 4294967295 },
+    ]
+    assert oversized_files(files).len() == 0
+    let again: Vec<FileEnt> = [
+        FileEnt { path: "/sources/install.wim", size: 4294967295 },
+    ]
+    assert !needs_wim_split(again)
+}
+
+test "oversized install.wim is excluded but needs a split, case-insensitively" {
+    let files: Vec<FileEnt> = [
+        FileEnt { path: "/sources/install.wim", size: 4294967296 },
+    ]
+    assert oversized_files(files).len() == 0
+    let again: Vec<FileEnt> = [
+        FileEnt { path: "/sources/install.wim", size: 4294967296 },
+    ]
+    assert needs_wim_split(again)
+    let cased: Vec<FileEnt> = [
+        FileEnt { path: "/Sources/Install.WIM", size: 4294967296 },
+    ]
+    assert oversized_files(cased).len() == 0
+    let cased_again: Vec<FileEnt> = [
+        FileEnt { path: "/Sources/Install.WIM", size: 4294967296 },
+    ]
+    assert needs_wim_split(cased_again)
+}
+
+test "marker_text matches the shell marker format" {
+    assert marker_text("Win11.iso", "2026-01-01T00:00:00Z", "/EFI/BOOT/BOOTX64.EFI", true) == "iso=Win11.iso\ncreated_at=2026-01-01T00:00:00Z\nefi_loader=/EFI/BOOT/BOOTX64.EFI\nwim_split=yes\n"
+    assert marker_text("Win11.iso", "2026-01-01T00:00:00Z", "/EFI/BOOT/BOOTX64.EFI", false) == "iso=Win11.iso\ncreated_at=2026-01-01T00:00:00Z\nefi_loader=/EFI/BOOT/BOOTX64.EFI\nwim_split=no\n"
+}
+
+test "wim_split_plan renders the wimlib-imagex split command" {
+    assert tunic.render(wim_split_plan("/sources/install.wim")) == "wimlib-imagex split /sources/install.wim /sources/install.swm 3800"
+}

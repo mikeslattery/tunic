@@ -1,0 +1,111 @@
+namespace tunic
+
+/// One external command, kept as data: install flows are built as
+/// plans of these first, then printed (dry run) or executed through
+/// the `Tool` service in tool.blood. Nothing destructive runs by
+/// accident while porting.
+pub struct Planned {
+    program: str,
+    args: Vec<str>,
+}
+
+/// Render `p` as one line, quoting arguments that contain spaces
+/// or quotes.
+pub fn render(p: Planned) -> str {
+    let line = p.program.clone()
+    for arg in p.args {
+        if arg.contains(" ") || arg.contains("\"") {
+            line.push(" \"")
+            line.push(arg.replace("\"", "\\\""))
+            line.push("\"")
+        } else {
+            line.push(" ")
+            line.push(arg)
+        }
+    }
+    line
+}
+
+/// The Windows boot-entry portion of the install as a plan:
+/// disable hibernation, mount the ESP, run the BCD sequence from
+/// boot.bcd_install_plan, unmount. (In the full flow the ESP file
+/// copies slot between the mountvol pair; the pre-flight checks,
+/// partitioning and ISO staging that precede this are not part of
+/// this plan yet.)
+pub fn install_plan() -> Vec<Planned> {
+    let bcd = boot.bcd_install_plan("%ProgramData%\\tunic", "", "Z", "/EFI/tunic/BOOTX64.EFI", "Tunic Fedora Installer")
+    let out: Vec<Planned> = []
+    out.push(Planned { program: "powercfg", args: ["/h", "off"] })
+    out.push(Planned { program: "mountvol", args: ["Z:", "/s"] })
+    for p in bcd {
+        out.push(p.clone())
+    }
+    out.push(Planned { program: "mountvol", args: ["Z:", "/d"] })
+    out
+}
+
+pub fn usage() -> str {
+    "tunic - install Linux without USB (Blood rewrite, in progress)\n\nusage: tunic <command>\n\n  plan           print the planned Windows install commands (dry run)\n  list-space     Linux: show GPT disks and free space (not ported yet)\n  stage <iso>    Linux: stage an ISO on a TUNIC_BOOT partition (not ported yet)\n  status         show staging partition and boot entries (not ported yet)\n  cleanup        remove staging partition and boot entries (not ported yet)\n  uninstall      Windows: undo BCD entry and staging (not ported yet)\n  version        print version\n  help           show this text\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, tunic.tool.Tool } {
+    try {
+        let args = std.os.args()
+        let cmd = if args.len() > 0 { args[0].clone() } else { "" }
+        if cmd.is_empty() || cmd == "help" || cmd == "--help" || cmd == "-h" {
+            std.sys.Stdio.write_out(usage())?
+            0
+        } else if cmd == "version" || cmd == "--version" {
+            std.sys.Stdio.write_out("tunic 0.1.0 (blood rewrite)\n")?
+            0
+        } else if cmd == "plan" {
+            for p in install_plan() {
+                tunic.tool.exec_planned(p.clone(), true)?
+            }
+            0
+        } else if cmd == "list-space" || cmd == "stage" || cmd == "status" || cmd == "cleanup" || cmd == "uninstall" || cmd == "inspect" {
+            std.sys.Stdio.eprintln("tunic: '$cmd' is not ported yet; try 'tunic plan'\n")
+            1
+        } else {
+            std.sys.Stdio.eprintln("tunic: unknown command '$cmd'\n")
+            std.sys.Stdio.write_out(usage())?
+            2
+        }
+    } catch {
+        std.sys.IoError { .. } => 1,
+        std.sys.Nonzero { .. } => 1,
+    }
+}
+
+test "render joins program and args" {
+    assert render(Planned { program: "bcdedit", args: ["/enum"] }) == "bcdedit /enum"
+}
+
+test "render quotes args with spaces" {
+    assert render(Planned { program: "bcdedit", args: ["/d", "Tunic Fedora Installer"] }) == "bcdedit /d \"Tunic Fedora Installer\""
+}
+
+test "install plan disables hibernation, mounts the ESP and ends with BCD export" {
+    let plan = install_plan()
+    assert render(plan[0]) == "powercfg /h off"
+    assert render(plan[1]) == "mountvol Z: /s"
+    assert render(plan[2]).starts_with("bcdedit /export ")
+    assert render(plan[plan.len() - 1]) == "mountvol Z: /d"
+}
+
+test "usage names the commands" {
+    assert usage().contains("plan")
+    assert usage().contains("stage <iso>")
+}
+
+test "plan command dry run prints the install plan" {
+    provide { tunic.tool.Tool.Fake, std.sys.Stdio.Capture } {
+        for p in install_plan() {
+            tunic.tool.exec_planned(p.clone(), true)?
+        }
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("+ powercfg /h off\n")
+        assert out.contains("+ mountvol Z: /s\n")
+        assert out.ends_with("+ mountvol Z: /d\n")
+    }
+}

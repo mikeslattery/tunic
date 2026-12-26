@@ -1,0 +1,78 @@
+namespace tunic.templates
+
+/// Replace every `{{<KEY>}}` in `tpl` for each key in `values`.
+/// Mirrors `Expand-Placeholders` in `tunic.ps1` (lines 921-927):
+/// placeholders whose key is absent from `values` are left untouched.
+pub fn expand(tpl: str, values: Map<str, str>) -> str {
+    let out = tpl.clone()
+    for k in values.keys_view() {
+        let .Some(v) = values.lookup(k) else { continue }
+        out = out.replace("{{${k}}}", v)
+    }
+    out
+}
+
+/// The Fedora kickstart partitioning commands for `mode`.
+/// Mirrors `Build-FedoraKickstart` in `tunic.ps1` (lines 1047-1063)
+/// verbatim, including the trailing newline the PowerShell
+/// here-strings carry for `full` and `dual` (the `custom` comment
+/// has none).
+pub fn kickstart_partition_cmds(mode: str, disk: str) -> str {
+    if mode == "full" {
+        "clearpart --all --initlabel\nautopart --type=btrfs\n"
+    } else if mode == "dual" {
+        "clearpart --none\npart /boot --fstype=\"ext4\" --size=1024 --ondisk=$disk\npart btrfs.1 --fstype=\"btrfs\" --size=1 --grow --ondisk=$disk\nbtrfs none --label=fedora btrfs.1\nbtrfs /     --subvol --name=root  fedora\nbtrfs /home --subvol --name=home  fedora\n"
+    } else {
+        "# Interactive partitioning in Anaconda"
+    }
+}
+
+/// The Linux disk name for disk `index`.
+/// The PowerShell original (`tunic.ps1` line 1045) hardcodes
+/// `nvme0n1` for NVMe disks and uses `sd` plus `char(97 + Number)`
+/// otherwise. This version generalizes the NVMe name to
+/// `nvme<index>n1` so the index is honored for both kinds.
+pub fn linux_disk_name(is_nvme: bool, index: u64) -> str {
+    if is_nvme {
+        "nvme${index}n1"
+    } else {
+        let letter = std.text.from_scalar((97 + index).to_u32())
+        "sd$letter"
+    }
+}
+
+test "expand replaces a repeated placeholder twice" {
+    let values: Map<str, str> = Map.new()
+    values.insert("HOSTNAME", "tunic")
+    assert expand("{{HOSTNAME}} {{HOSTNAME}}", values) == "tunic tunic"
+}
+
+test "expand leaves unknown placeholders intact" {
+    let values: Map<str, str> = Map.new()
+    values.insert("HOSTNAME", "tunic")
+    assert expand("{{HOSTNAME}} {{UNKNOWN}}", values) == "tunic {{UNKNOWN}}"
+}
+
+test "expand with an empty map returns the input unchanged" {
+    let values: Map<str, str> = Map.new()
+    assert expand("host={{HOSTNAME}}", values) == "host={{HOSTNAME}}"
+}
+
+test "kickstart full mode clears the whole disk" {
+    assert kickstart_partition_cmds("full", "sda").contains("clearpart --all")
+}
+
+test "kickstart dual mode clears nothing" {
+    assert kickstart_partition_cmds("dual", "sda").contains("clearpart --none")
+}
+
+test "kickstart custom mode is only a comment" {
+    assert !kickstart_partition_cmds("custom", "sda").contains("clearpart --all")
+    assert kickstart_partition_cmds("custom", "sda").contains("#")
+}
+
+test "linux disk names follow the index" {
+    assert linux_disk_name(true, 0) == "nvme0n1"
+    assert linux_disk_name(false, 0) == "sda"
+    assert linux_disk_name(false, 1) == "sdb"
+}
