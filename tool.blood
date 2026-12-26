@@ -29,7 +29,33 @@ pub layer Tool.Live: Tool needs { std.sys.Process } {
 /// for bcdedit/lsblk, an argument). Unknown programs fail NotFound.
 pub fn canned(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError, std.sys.Nonzero } {
     let prog = cmd.program.clone()
-    if prog == "bcdedit" && cmd.args.contains("/enum") {
+    if prog == "powershell.exe" {
+        let script = ""
+        for a in cmd.args {
+            if a.contains("Get-PartitionSupportedSize") || a.contains("IsInRole") || a.contains("TotalPhysicalMemory") || a.contains("OSVersion") || a.contains("Mount-DiskImage") || a.contains("Get-Culture") {
+                script = a.clone()
+            }
+        }
+        if script.contains("Get-PartitionSupportedSize") {
+            std.sys.Output { status: .Code { code: 0 }, stdout: "number=0\noffset=1048576\nsize=137438953472\nsizemin=34359738368\ndisksize=274877906944\nnextoffset=0\nhasnext=0\nnvme=1\ngpt=1\n", stderr: "" }
+        } else if script.contains("IsInRole") {
+            std.sys.Output { status: .Code { code: 0 }, stdout: "True\n", stderr: "" }
+        } else if script.contains("TotalPhysicalMemory") {
+            std.sys.Output { status: .Code { code: 0 }, stdout: "17179869184\n", stderr: "" }
+        } else if script.contains("OSVersion") {
+            std.sys.Output { status: .Code { code: 0 }, stdout: "10\n", stderr: "" }
+        } else if script.contains("Mount-DiskImage") {
+            std.sys.Output { status: .Code { code: 0 }, stdout: "E\nFedora-WS-Live\n", stderr: "" }
+        } else if script.contains("Get-Culture") {
+            std.sys.Output { status: .Code { code: 0 }, stdout: "en-US\n", stderr: "" }
+        } else {
+            std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
+        }
+    } else if prog == "manage-bde.exe" {
+        std.sys.Output { status: .Code { code: 0 }, stdout: "BitLocker Drive Encryption: Configuration Tool\nVolume C: []\nSize: 128 GB\nProtection Status: Protection Off\n", stderr: "" }
+    } else if prog == "powercfg" || prog == "mountvol" || prog == "reg.exe" || prog == "defrag.exe" || prog == "shutdown.exe" {
+        std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
+    } else if prog == "bcdedit" && cmd.args.contains("/enum") {
         std.sys.Output {
             status: .Code { code: 0 },
             stdout: "Windows Boot Manager\n--------------------\nidentifier              {bootmgr}\ndevice                  partition=C:\npath                    \\EFI\\Microsoft\\Boot\\bootmgfw.efi\ndescription             Windows Boot Manager\nlocale                  en-US\ninherit                 {globalsettings}\ndefault                 {current}\nresumeobject            {a1b2c3d4-1111-2222-3333-444455556666}\ndisplayorder            {current}\ntoolsdisplayorder       {memdiag}\ntimeout                 30\n\nWindows Loader\n--------------\nidentifier              {current}\ndevice                  partition=C:\npath                    \\Windows\\system32\\winload.efi\ndescription             Windows 11\nlocale                  en-US\ninherit                 {bootloadersettings}\nrecoverysequence        {a1b2c3d4-1111-2222-3333-444455556666}\ndisplaymessageoverride  Recovery\nosdevice                partition=C:\nsystemroot              \\Windows\nresumeobject            {a1b2c3d4-1111-2222-3333-444455556666}\nnx                      OptIn\nbootmenupolicy          Standard\n",

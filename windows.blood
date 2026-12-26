@@ -1,0 +1,171 @@
+namespace tunic.windows
+
+/// Wrap a PowerShell script as a planned `powershell.exe` call.
+/// Scripts built here only ever interpolate drive letters, numbers
+/// and single-quoted paths (see `ps_quote`), never raw user text.
+pub fn power_shell(script: str) -> tunic.Planned {
+    tunic.Planned { program: "powershell.exe", args: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script.clone()] }
+}
+
+/// The PowerShell literal `$false`, built without interpolation.
+pub fn ps_false() -> str {
+    let s = std.text.from_scalar(36)
+    s.push("false")
+    s
+}
+
+/// A PowerShell variable reference like `$p`, built without
+/// interpolation (scripts use `__P__`-style tokens replaced with
+/// this at build time, since Blood would eat a bare `$p`).
+pub fn ps_var(name: str) -> str {
+    let s = std.text.from_scalar(36)
+    s.push(name)
+    s
+}
+
+/// Single-quote a string for PowerShell (embedded quotes doubled).
+pub fn ps_quote(s: str) -> str {
+    "'${s.replace("'", "''")}'"
+}
+
+/// Facts about the disk hosting the Windows partition, parsed from
+/// `disk_info_script` output (`key=value` lines).
+pub struct DiskInfo {
+    number: u64,
+    offset: u64,
+    size: u64,
+    size_min: u64,
+    disk_size: u64,
+    next_offset: u64,
+    has_next: bool,
+    is_nvme: bool,
+    is_gpt: bool,
+}
+
+/// PowerShell that prints the DiskInfo keys for drive `letter`
+/// (mirrors calcPartition in tunic.ps1:1274-1297).
+pub fn disk_info_script(letter: str) -> str {
+    let script = "__P__ = Get-Partition -DriveLetter ${letter}; __D__ = Get-Disk -Number __P__.DiskNumber; __S__ = Get-PartitionSupportedSize -DriveLetter ${letter}; __N__ = Get-Partition -DiskNumber __P__.DiskNumber | Where-Object { __U__.Offset -ge (__P__.Offset + __P__.Size) } | Sort-Object Offset | Select-Object -First 1; @(\"number=$(__P__.DiskNumber)\", \"offset=$(__P__.Offset)\", \"size=$(__P__.Size)\", \"sizemin=$(__S__.SizeMin)\", \"disksize=$(__D__.Size)\", \"nextoffset=$(if (__N__) { __N__.Offset } else { 0 })\", \"hasnext=$(if (__N__) { 1 } else { 0 })\", \"nvme=$(if (__D__.BusType -eq 'NVMe') { 1 } else { 0 })\", \"gpt=$(if (__D__.PartitionStyle -eq 'GPT') { 1 } else { 0 })\") -join \"`n\""
+    let script = script.replace("__P__", ps_var("p"))
+    let script = script.replace("__D__", ps_var("d"))
+    let script = script.replace("__S__", ps_var("s"))
+    let script = script.replace("__N__", ps_var("n"))
+    let script = script.replace("__U__", ps_var("_"))
+    script
+}
+
+pub fn parse_disk_info(text: str) -> DiskInfo {
+    let info = DiskInfo { number: 0, offset: 0, size: 0, size_min: 0, disk_size: 0, next_offset: 0, has_next: false, is_nvme: false, is_gpt: false }
+    for line in text.lines() {
+        let fields = line.trim().split("=")
+        if fields.len() >= 2 {
+            let key = fields[0]
+            let value = fields[1]
+            let num = checks_value(value)
+            if key == "number" {
+                info.number = num
+            } else if key == "offset" {
+                info.offset = num
+            } else if key == "size" {
+                info.size = num
+            } else if key == "sizemin" {
+                info.size_min = num
+            } else if key == "disksize" {
+                info.disk_size = num
+            } else if key == "nextoffset" {
+                info.next_offset = num
+            } else if key == "hasnext" {
+                info.has_next = num == 1
+            } else if key == "nvme" {
+                info.is_nvme = num == 1
+            } else if key == "gpt" {
+                info.is_gpt = num == 1
+            }
+        }
+    }
+    info
+}
+
+pub fn checks_value(text: str) -> u64 {
+    tunic.checks.parse_gb(text) ?? 0
+}
+
+/// The Windows partition gap for this disk layout, via the pure
+/// partition math in disk.blood.
+pub fn gap_bytes(info: DiskInfo) -> u64 {
+    let parts: Vec<tunic.disk.Part> = []
+    if info.has_next {
+        parts.push(tunic.disk.Part { offset: info.next_offset, size: 0 })
+    }
+    tunic.disk.gap_after(parts, info.offset, info.size, info.disk_size)
+}
+
+/// First `{...}` GUID-like token in `text` (the `bcdedit /copy`
+/// output), braces included, or .None.
+pub fn parse_guid(text: str) -> Option<str> {
+    let start: u64 = 0
+    let inside = false
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '{' && !inside {
+            start = i
+            inside = true
+        } else if b == '}' && inside {
+            let token: view str = text[start..i + 1]
+            let owned = token.to_owned()
+            let valid = guid_body_ok(owned)
+            if valid {
+                return .Some(owned)
+            }
+            inside = false
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn guid_body_ok(token: str) -> bool {
+    let i: u64 = 1
+    while i + 1 < token.len() {
+        let b = token.byte(i)
+        if !(std.text.is_ascii_hexdigit(b) || b == '-') {
+            return false
+        }
+        i += 1
+    }
+    token.len() > 10
+}
+
+test "parse_disk_info reads key=value lines" {
+    let info = parse_disk_info("number=0\noffset=1048576\nsize=137438953472\nsizemin=34359738368\ndisksize=274877906944\nnextoffset=0\nhasnext=0\nnvme=1\ngpt=1\n")
+    assert info.number == 0
+    assert info.size == 137438953472
+    assert info.size_min == 34359738368
+    assert info.disk_size == 274877906944
+    assert info.is_nvme
+    assert info.is_gpt
+    assert !info.has_next
+}
+
+test "gap_bytes reserves the last MiB at disk end" {
+    let info = parse_disk_info("number=0\noffset=1048576\nsize=104857600\ndisksize=1073741824\nnextoffset=0\nhasnext=0\nnvme=0\ngpt=1\n")
+    assert gap_bytes(info) == 1073741824 - 1048576 - 104857600 - 1048576
+}
+
+test "parse_guid finds the loader GUID in bcdedit copy output" {
+    let text = "The entry was successfully copied to {a1b2c3d4-1111-2222-3333-444455556666}.\n"
+    assert parse_guid(text) == .Some("{a1b2c3d4-1111-2222-3333-444455556666}")
+    assert parse_guid("no guid here") == .None
+    assert parse_guid("{not a guid}") == .None
+}
+
+test "ps_false is the PowerShell literal" {
+    assert ps_false().len() == 6
+    assert ps_false().ends_with("false")
+    assert ps_false().starts_with("$")
+}
+
+test "ps_quote doubles embedded single quotes" {
+    assert ps_quote("C:\\a'b.iso") == "'C:\\a''b.iso'"
+}

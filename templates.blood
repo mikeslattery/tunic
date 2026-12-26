@@ -41,6 +41,41 @@ pub fn linux_disk_name(is_nvme: bool, index: u64) -> str {
     }
 }
 
+/// Placeholder values for `files/grub.fedora.cfg`, mirroring
+/// `Build-FedoraGrubCfg` in `tunic.ps1` (lines 1081-1119): titles
+/// and kernel arguments per family, RAM-load primary entry only
+/// for full-disk installs with enough RAM.
+pub fn fedora_grub_values(family: str, is_full: bool, enough_ram: bool, has_repo: bool, linux_cmd: str, initrd_cmd: str, kernel_path: str, initrd_path: str) -> Map<str, str> {
+    let values: Map<str, str> = Map.new()
+    if family == "fedora-live" {
+        let primary_title = "Start Fedora Live Installer (Tunic)"
+        let primary_args = "root=live:LABEL=TUNIC_BOOT rd.live.image quiet rhgb"
+        if is_full && enough_ram {
+            primary_title = "Start Fedora Live Installer (Loaded to RAM)"
+            primary_args = "root=live:LABEL=TUNIC_BOOT rd.live.image rd.live.ram=1 quiet rhgb"
+        }
+        values.insert("PRIMARY_TITLE", primary_title.clone())
+        values.insert("PRIMARY_ARGS", primary_args.clone())
+        values.insert("ALT_TITLE", "Start Fedora Live (Load to RAM - rd.live.ram=1)")
+        values.insert("ALT_ARGS", "root=live:LABEL=TUNIC_BOOT rd.live.image rd.live.ram=1 quiet")
+        values.insert("NOMODESET_TITLE", "Start Fedora Live (Basic Graphics / nomodeset)")
+        values.insert("NOMODESET_ARGS", "root=live:LABEL=TUNIC_BOOT rd.live.image nomodeset")
+    } else {
+        let repo_arg = if has_repo { " inst.repo=hd:LABEL=TUNIC_BOOT" } else { "" }
+        values.insert("PRIMARY_TITLE", "Start Fedora Installer (Interactive)")
+        values.insert("PRIMARY_ARGS", "inst.stage2=hd:LABEL=TUNIC_BOOT${repo_arg} quiet")
+        values.insert("ALT_TITLE", "Start Fedora Installer (Automated Kickstart)")
+        values.insert("ALT_ARGS", "inst.stage2=hd:LABEL=TUNIC_BOOT${repo_arg} inst.ks=hd:LABEL=TUNIC_BOOT:/ks.cfg quiet")
+        values.insert("NOMODESET_TITLE", "Start Fedora Installer (Basic Graphics / nomodeset)")
+        values.insert("NOMODESET_ARGS", "inst.stage2=hd:LABEL=TUNIC_BOOT${repo_arg} inst.xdriver=vesa nomodeset")
+    }
+    values.insert("LINUX_CMD", linux_cmd.clone())
+    values.insert("INITRD_CMD", initrd_cmd.clone())
+    values.insert("KERNEL_PATH", kernel_path.clone())
+    values.insert("INITRD_PATH", initrd_path.clone())
+    values
+}
+
 test "expand replaces a repeated placeholder twice" {
     let values: Map<str, str> = Map.new()
     values.insert("HOSTNAME", "tunic")
@@ -75,4 +110,18 @@ test "linux disk names follow the index" {
     assert linux_disk_name(true, 0) == "nvme0n1"
     assert linux_disk_name(false, 0) == "sda"
     assert linux_disk_name(false, 1) == "sdb"
+}
+
+test "fedora grub values mirror the PowerShell titles and args" {
+    let live = fedora_grub_values("fedora-live", false, false, false, "linuxefi", "initrdefi", "/k", "/i")
+    assert (live.lookup("PRIMARY_TITLE") ?? "") == "Start Fedora Live Installer (Tunic)"
+    assert (live.lookup("PRIMARY_ARGS") ?? "") == "root=live:LABEL=TUNIC_BOOT rd.live.image quiet rhgb"
+    let full_ram = fedora_grub_values("fedora-live", true, true, false, "linuxefi", "initrdefi", "/k", "/i")
+    assert (full_ram.lookup("PRIMARY_TITLE") ?? "") == "Start Fedora Live Installer (Loaded to RAM)"
+    assert (full_ram.lookup("PRIMARY_ARGS") ?? "").contains("rd.live.ram=1")
+    let installer = fedora_grub_values("fedora-installer", false, false, true, "linux", "initrd", "/k", "/i")
+    assert (installer.lookup("ALT_ARGS") ?? "").contains("inst.ks=hd:LABEL=TUNIC_BOOT:/ks.cfg")
+    assert (installer.lookup("PRIMARY_ARGS") ?? "").contains("inst.repo=hd:LABEL=TUNIC_BOOT")
+    assert (installer.lookup("LINUX_CMD") ?? "") == "linux"
+    assert (installer.lookup("KERNEL_PATH") ?? "") == "/k"
 }

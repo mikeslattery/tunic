@@ -66,6 +66,11 @@ pub struct IsoProbe {
     has_discinfo: bool,
     boot_args: str,
     label: str,
+    kernel_path: str = "",
+    initrd_path: str = "",
+    linux_cmd: str = "linuxefi",
+    initrd_cmd: str = "initrdefi",
+    has_repo: bool = false,
 }
 
 /// Classify an ISO into casper, fedora-live, fedora-installer, or unknown.
@@ -218,7 +223,7 @@ pub struct ProbeResult {
 /// volume label stays "" (not available from a tree), and symlinked
 /// directories are not followed.
 pub fn probe_tree(root: str) -> ProbeResult needs { std.sys.Fs } fails { std.sys.IoError } {
-    let probe = IsoProbe { has_casper_vmlinuz: false, has_live_squashfs: false, has_install_img: false, has_discinfo: false, boot_args: "", label: "" }
+    let probe = IsoProbe { has_casper_vmlinuz: false, has_live_squashfs: false, has_install_img: false, has_discinfo: false, boot_args: "", label: "", kernel_path: "", initrd_path: "", linux_cmd: "linuxefi", initrd_cmd: "initrdefi", has_repo: false }
     let paths: Vec<str> = []
     let dirs: Vec<str> = [root.clone()]
     let i: u64 = 0
@@ -244,18 +249,50 @@ pub fn probe_tree(root: str) -> ProbeResult needs { std.sys.Fs } fails { std.sys
                 if entry.name.lower() == ".discinfo" {
                     probe.has_discinfo = true
                 }
-                if entry.name.lower() == "grub.cfg" && probe.boot_args.is_empty() {
+                if lower.contains("/repodata/") {
+                    probe.has_repo = true
+                }
+                if entry.name.lower() == "grub.cfg" {
                     let text = try { std.sys.Fs.read_text(path)? } catch {
                         std.Malformed { .. } => "",
                         _ => ?,
                     }
                     for line in text.lines() {
-                        let t = line.trim()
-                        if (t.starts_with("linuxefi ") || t.starts_with("linux ")) && probe.boot_args.is_empty() {
-                            probe.boot_args = t.clone()
+                        let toks = line.trim().split_whitespace()
+                        if toks.len() > 0 && (toks[0] == "linux" || toks[0] == "linuxefi") && probe.kernel_path.is_empty() {
+                            probe.linux_cmd = toks[0].clone()
+                            if toks.len() > 1 {
+                                probe.kernel_path = toks[1].clone()
+                            }
+                            let rest = ""
+                            let j: u64 = 2
+                            while j < toks.len() {
+                                if !rest.is_empty() {
+                                    rest.push(" ")
+                                }
+                                rest.push(toks[j].clone())
+                                j += 1
+                            }
+                            probe.boot_args = rest
+                        }
+                        if toks.len() > 1 && (toks[0] == "initrd" || toks[0] == "initrdefi") && probe.initrd_path.is_empty() {
+                            probe.initrd_cmd = toks[0].clone()
+                            probe.initrd_path = toks[1].clone()
                         }
                     }
                 }
+            }
+        }
+    }
+    if probe.kernel_path.is_empty() || probe.initrd_path.is_empty() {
+        for p in paths {
+            let lower = lower_slash(p)
+            let rel: view str = p[root.len()..]
+            if probe.kernel_path.is_empty() && lower.contains("vmlinuz") {
+                probe.kernel_path = rel.to_owned()
+            }
+            if probe.initrd_path.is_empty() && lower.contains("initrd") {
+                probe.initrd_path = rel.to_owned()
             }
         }
     }
@@ -287,6 +324,10 @@ test "probe_tree reads grub.cfg boot args" {
         let result = probe_tree("/iso")?
         assert result.probe.has_live_squashfs
         assert result.probe.boot_args.contains("rd.live.image")
+        assert result.probe.linux_cmd == "linuxefi"
+        assert result.probe.kernel_path == "/images/pxeboot/vmlinuz"
+        assert result.probe.initrd_cmd == "initrdefi"
+        assert result.probe.initrd_path == "/images/pxeboot/initrd.img"
         assert classify(result.probe) == "fedora-live"
     }
 }
