@@ -27,7 +27,7 @@ pub layer Tool.Live: Tool needs { std.sys.Process } {
 
 /// Canned outputs for the fake layer, keyed on the program (and,
 /// for bcdedit/lsblk, an argument). Unknown programs fail NotFound.
-pub fn canned(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError, std.sys.Nonzero } {
+priv fn canned(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError, std.sys.Nonzero } {
     let prog = cmd.program.clone()
     if prog == "powershell.exe" {
         let script = ""

@@ -11,6 +11,8 @@ pub struct GuiState {
     linux_gb: str = "",
     agree: bool = false,
     armed: bool = false,
+    found: Vec<str> = [],
+    found_text: str = "",
     status: str = "Pick an install type and ISO, tick the disclaimer, then Install.",
 }
 
@@ -25,6 +27,8 @@ pub enum GuiMsg {
     ToggleAgree,
     InstallClicked,
     QuitClicked,
+    FindClicked,
+    UseFirstClicked,
 }
 
 pub fn mode_label(mode: u64, which: u64, name: str) -> str {
@@ -77,6 +81,39 @@ pub fn gui_install_args(s: GuiState) -> Vec<str> {
     args
 }
 
+/// Local ISO discovery (tunic.ps1 Get-LocalIsoEntries): scan the
+/// cwd, its `iso` folder and ~/Downloads for *.iso, Fedora first.
+/// Directories that cannot be listed are skipped.
+pub fn discover_isos() -> Vec<tunic.iso.IsoEntry> needs { std.sys.Fs, std.sys.Env } {
+    let dirs: Vec<str> = [".", "iso"]
+    if std.sys.Env.var("USERPROFILE") is .Some(profile) {
+        dirs.push("${profile}\\Downloads")
+    }
+    let entries: Vec<tunic.iso.IsoEntry> = []
+    for dir in tunic.iso.dedupe_dirs(dirs) {
+        let listing = try { std.sys.Fs.list(dir)? } catch {
+            std.sys.IoError { .. } => []
+        }
+        for entry in listing {
+            if entry.kind is .File && tunic.iso.ends_icase(entry.name, ".iso") {
+                let path = if dir == "." {
+                    entry.name.clone()
+                } else {
+                    "$dir/${entry.name}"
+                }
+                let size = try {
+                    let st = std.sys.Fs.stat(path)?
+                    st.len
+                } catch {
+                    std.sys.IoError { .. } => 0
+                }
+                entries.push(tunic.iso.IsoEntry { name: entry.name.clone(), path: path, size_bytes: size })
+            }
+        }
+    }
+    tunic.iso.fedora_first(entries)
+}
+
 // The GUI handler runs the same run_install the CLI exposes. It is
 // synchronous (like the PowerShell original, which blocks its UI
 // thread through the install), so progress goes to the console.
@@ -105,6 +142,11 @@ pub fn draw(s: GuiState, mut v: ui.View<GuiMsg>) {
             v.button("mode-custom", mode_label(s.mode, 2, "Custom / Advanced"), GuiMsg.ModeCustom)
         }
         v.field("iso", "Linux ISO path", s.iso.clone(), ui.FieldSpec {}, iso_msg)
+        v.row("find", ui.Box { gap: 8.0 }) { mut v =>
+            v.button("find-isos", "Find ISOs", GuiMsg.FindClicked)
+            v.button("use-first", "Use first found", GuiMsg.UseFirstClicked)
+        }
+        v.text("found", s.found_text.clone(), ui.StyleId.none())
         v.field("user", "User name (Fedora installer ISOs only)", s.user.clone(), ui.FieldSpec {}, user_msg)
         v.field("password", "Password", s.password.clone(), ui.FieldSpec {}, password_msg)
         v.field("gb", "Linux size in GB (dual boot)", s.linux_gb.clone(), ui.FieldSpec {}, gb_msg)
@@ -121,13 +163,24 @@ pub fn draw(s: GuiState, mut v: ui.View<GuiMsg>) {
 // program entry body may provide the C-backed WindowHost layer
 // (a helper here would need an Ffi symbol declaration).
 
+test "discover_isos finds isos in the iso folder through memfs" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("iso")?
+        std.sys.write_text("iso/Fedora.iso", "x")?
+        std.sys.write_text("iso/notes.txt", "y")?
+        let found = discover_isos()
+        assert found.len() == 1
+        assert found[0].name == "Fedora.iso"
+    }
+}
+
 test "mode_label marks the selected mode" {
     assert mode_label(1, 1, "Dual boot") == "[x] Dual boot"
     assert mode_label(1, 0, "Dual boot") == "[ ] Dual boot"
 }
 
 test "gui_install_args builds the CLI arguments from the form" {
-    let s = GuiState { mode: 1, iso: "/f.iso", user: "bob", password: "pw", linux_gb: "40", agree: true, armed: false, status: "" }
+    let s = GuiState { mode: 1, iso: "/f.iso", user: "bob", password: "pw", linux_gb: "40", agree: true, armed: false, found: [], found_text: "", status: "" }
     let args = gui_install_args(s)
     assert args.len() == 11
     assert args[0] == "install"

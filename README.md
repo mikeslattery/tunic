@@ -3,6 +3,36 @@
 Install Linux over or alongside an existing Windows install, straight from Windows,
 without requiring to boot from external media like a flash drive or making BIOS configuration changes.
 
+## Blood rewrite (`rewrite` branch)
+
+This branch is a from-scratch rewrite of Tunic in the [Blood](https://blood-lang.org/)
+language (early pre-alpha, pinned at 0.0.23). The legacy `tunic.ps1` / `tunic-swap.sh`
+implementations are removed here; `master` keeps them.
+
+Build (Windows): install Blood 0.0.23 for Windows x86_64 (releases page, SHA-256
+verified) plus Clang 16+ / lld-link / MSVC Build Tools + Windows SDK, put its `bin`
+on PATH, then from the repo root run `blood pkg lock`, `blood check`, `blood test`,
+`blood build`. That produces a single native `tunic.exe` — no NSIS wrapper, no
+PowerShell dependency at runtime for the orchestration logic (storage operations
+still call documented PowerShell cmdlets under the hood). Run it from a directory
+containing `files/` (the grub/kickstart/preseed templates).
+
+Commands: no arguments opens the GUI. `install --iso <path> [--mode dual|full|custom]
+[--linux-gb N] [--user U --password P] [--dry-run]` (Windows; elevated prompt),
+`uninstall [--dry-run]`, `plan`, and on Linux `stage <iso> [--create-on DISK |
+--partition DEV] [--size MiB] [--efi PATH] [--no-bootnext] [--no-reboot] [--dry-run]`,
+`list-space`, `status`, `cleanup [--keep-partition] [--dry-run]`, plus
+`inspect <mounted-iso-dir>`, `version`, `help`.
+
+Known deviations from the legacy scripts: local ISOs only (the downloadable
+catalogue is not ported yet); timezone falls back to `Etc/UTC` (the CLDR
+Windows→IANA mapping is not ported yet); `--yes` never auto-reboots; elevation must
+be started from an elevated prompt (no self-relaunch yet); `cleanup` verifies the
+staging marker before deleting anything (the shell script deleted NVRAM entries
+first); the GUI Install button asks for a second confirming click. The live
+partition/boot flows are covered by unit tests and dry-run plans, not yet by
+destructive hardware runs — test on a VM or a backed-up machine first.
+
 ![Alt text](https://i.imgur.com/VOhRiGh.png) <!-- primary form -->
 ![Alt text](https://i.imgur.com/YNNt4HZ.png) <!-- dual boot form -->
 ![Alt text](https://i.imgur.com/9P8auhO.png) <!-- progress -->

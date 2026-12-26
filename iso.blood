@@ -29,12 +29,18 @@ pub fn ends_icase(s: str, suffix: str) -> bool {
 
 /// Dedupe directory paths case-insensitively, keeping the first occurrence and its order.
 pub fn dedupe_dirs(dirs: Vec<str>) -> Vec<str> {
-    let seen: Map<str, bool> = Map.new()
+    let seen: Vec<str> = []
     let out: Vec<str> = []
     for d in dirs {
         let key = lower_slash(d)
-        if !seen.contains_str(key) {
-            seen.insert(key, true)
+        let dup = false
+        for s in seen {
+            if eq_icase(s, key) {
+                dup = true
+            }
+        }
+        if !dup {
+            seen.push(key)
             out.push(d.clone())
         }
     }

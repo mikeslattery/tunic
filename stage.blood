@@ -33,15 +33,6 @@ pub fn needs_wim_split(files: Vec<FileEnt>) -> bool {
     false
 }
 
-/// The wimlib-imagex split command (tunic-swap.sh:615): source is the
-/// wim path, destination is `install.swm` alongside it (sh writes
-/// `${BOOT_MNT}/${wim_dir}/install.swm`, and this single-path form keeps
-/// the wim's own directory), chunk size 3800 MiB (sh:20).
-pub fn wim_split_plan(wim_path: str) -> tunic.Planned {
-    let swm_path = wim_path.replace("install.wim", "install.swm")
-    tunic.Planned { program: "wimlib-imagex", args: ["split", wim_path.clone(), swm_path, "3800"] }
-}
-
 /// The `.tunic-swap` marker file contents (tunic-swap.sh:625-630),
 /// with `wim_split=yes` or `wim_split=no` as sh writes them (sh:629).
 pub fn marker_text(iso_name: str, created_at: str, efi_loader: str, wim_split: bool) -> str {
@@ -187,10 +178,6 @@ test "oversized install.wim is excluded but needs a split, case-insensitively" {
 test "marker_text matches the shell marker format" {
     assert marker_text("Win11.iso", "2026-01-01T00:00:00Z", "/EFI/BOOT/BOOTX64.EFI", true) == "iso=Win11.iso\ncreated_at=2026-01-01T00:00:00Z\nefi_loader=/EFI/BOOT/BOOTX64.EFI\nwim_split=yes\n"
     assert marker_text("Win11.iso", "2026-01-01T00:00:00Z", "/EFI/BOOT/BOOTX64.EFI", false) == "iso=Win11.iso\ncreated_at=2026-01-01T00:00:00Z\nefi_loader=/EFI/BOOT/BOOTX64.EFI\nwim_split=no\n"
-}
-
-test "wim_split_plan renders the wimlib-imagex split command" {
-    assert tunic.render(wim_split_plan("/sources/install.wim")) == "wimlib-imagex split /sources/install.wim /sources/install.swm 3800"
 }
 
 test "iso_name, iso_stem and default_label" {

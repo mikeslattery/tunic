@@ -2,130 +2,116 @@ name: CI
 
 on:
   push:
-    branches: [ master, main ]
-    tags: [ 'v*' ]
+    branches: [master, main, rewrite]
+    tags: ["v*"]
   pull_request:
-    branches: [ master, main ]
+    branches: [master, main, rewrite]
   workflow_dispatch:
     inputs:
       create_release:
-        description: 'Publish a GitHub Release with tunic.exe'
-        required: false
-        default: false
+        description: "Create a GitHub release"
         type: boolean
+        default: false
       release_tag:
-        description: 'Release tag name (used when create_release is true)'
-        required: false
-        default: 'v0.3.0-fedora45'
+        description: "Release tag (used with create_release)"
         type: string
+        default: "v0.3.0-fedora45"
 
 permissions:
   contents: write
 
 jobs:
-  build:
+  blood-windows:
     runs-on: windows-latest
     steps:
-    - name: Checkout
-      uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-    - name: Validate PowerShell scripts and templates
-      shell: powershell
-      run: |
-        $ErrorActionPreference = 'Stop'
+      - name: Install LLVM (clang + lld-link)
+        shell: pwsh
+        run: choco install llvm --no-progress -y
 
-        $err = $null
-        [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path '.\tunic.ps1'), [ref]$null, [ref]$err)
-        if ($err) { $err; exit 1 }
+      - name: Install Blood 0.0.23 (Windows, SHA-256 verified)
+        shell: pwsh
+        run: |
+          $ver = "0.0.23"
+          $base = "https://github.com/anomalyco/blood/releases/download/v$ver"
+          $zip = "blood-$ver-windows-x86_64.zip"
+          Invoke-WebRequest "$base/$zip" -OutFile $zip
+          Invoke-WebRequest "$base/SHA256SUMS.txt" -OutFile SHA256SUMS.txt
+          $expected = ((Select-String -Path SHA256SUMS.txt -Pattern $zip).Line -split '\s+')[0]
+          $actual = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          if ($expected -ne $actual) { throw "SHA-256 mismatch for $zip" }
+          $dest = "$env:LOCALAPPDATA\Programs\blood-$ver"
+          Expand-Archive $zip -DestinationPath $dest -Force
+          "$dest\bin" >> $env:GITHUB_PATH
 
-        [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path '.\files\distros.ps1'), [ref]$null, [ref]$err)
-        if ($err) { $err; exit 1 }
+      - name: Blood check, test, build
+        shell: pwsh
+        run: |
+          blood --version
+          blood check
+          blood test
+          blood build
+          if (-not (Test-Path tunic.exe)) { throw "tunic.exe not produced" }
 
-        powershell -NoProfile -ExecutionPolicy Bypass -File .\tunic.ps1 noop
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tunic-windows
+          path: tunic.exe
 
-        $tz = powershell -NoProfile -ExecutionPolicy Bypass -File .\tunic.ps1 tz
-        if (-not $tz -or $tz -match '\s') {
-          throw "Invalid timezone output: '$tz'"
-        }
-        Write-Host "Timezone check OK: $tz"
+  blood-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
 
-        $distros = . .\files\distros.ps1
-        if (-not $distros -or $distros.Count -lt 1) {
-          throw "No distros loaded from files/distros.ps1"
-        }
-        Write-Host "Loaded $($distros.Count) distros. First: $($distros[0].name)"
+      - name: Install Clang/LLD
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
 
-        foreach ($f in @('.\files\grub.fedora.cfg', '.\files\ks.cfg', '.\files\grub.cfg', '.\files\preseed.cfg', '.\run-tunic.bat', '.\tunic.nsi')) {
-          if (-not (Test-Path -LiteralPath $f)) {
-            throw "Missing required file: $f"
-          }
-        }
+      - name: Install Blood 0.0.23 (Linux, SHA-256 verified)
+        run: |
+          ver=0.0.23
+          archive="blood-$ver-linux-x86_64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v$ver"
+          curl -fsSL "$base/$archive" -o "$archive"
+          curl -fsSL "$base/SHA256SUMS.txt" -o SHA256SUMS.txt
+          grep "  $archive\$" SHA256SUMS.txt | sha256sum -c -
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "$archive" -C "$HOME/.local/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
 
-        $grubCfg = Get-Content -LiteralPath '.\files\grub.fedora.cfg' -Raw
-        if ($grubCfg -match '(?m)^\s*insmod\s') {
-          throw "files/grub.fedora.cfg must not invoke insmod under Secure Boot"
-        }
-        Write-Host "All Tunic CI checks passed."
+      - name: Blood check, test, build
+        run: |
+          blood --version
+          blood check
+          blood test
+          blood build
+          mv tunic tunic-linux
+          ./tunic-linux version
 
-    - name: Go vet check
-      shell: powershell
-      run: |
-        if (Get-Command go -ErrorAction SilentlyContinue) {
-          $env:GO111MODULE = 'off'
-          go vet .
-        } else {
-          Write-Host "Go not installed on runner, skipping."
-        }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tunic-linux
+          path: tunic-linux
 
-    - name: Build tunic.exe with NSIS
-      shell: powershell
-      run: |
-        $ErrorActionPreference = 'Stop'
-        $makensis = Get-Command makensis -ErrorAction SilentlyContinue
-        if (-not $makensis) {
-          choco install -y nsis --no-progress | Out-Host
-          $nsisBin = 'C:\Program Files (x86)\NSIS\makensis.exe'
-        } else {
-          $nsisBin = $makensis.Source
-        }
-        if (-not (Test-Path -LiteralPath $nsisBin)) {
-          throw "makensis.exe not found at $nsisBin"
-        }
-        & $nsisBin /V2 tunic.nsi
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath '.\tunic.exe')) {
-          throw "NSIS build failed (exit $LASTEXITCODE)"
-        }
-        Get-Item .\tunic.exe | Select-Object Name, Length
+  release:
+    if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.create_release)
+    needs: [blood-windows, blood-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
 
-    - name: Upload build artifact
-      uses: actions/upload-artifact@v4
-      with:
-        name: tunic-windows
-        path: |
-          tunic.exe
-          run-tunic.bat
-
-    - name: Publish GitHub Release
-      if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.create_release)
-      shell: powershell
-      env:
-        GH_TOKEN: ${{ github.token }}
-      run: |
-        $ErrorActionPreference = 'Stop'
-        $tag = if ($env:GITHUB_REF -like 'refs/tags/*') {
-          $env:GITHUB_REF -replace '^refs/tags/', ''
-        } else {
-          '${{ inputs.release_tag }}'
-        }
-        $exists = $true
-        try { gh release view $tag 2>$null | Out-Null } catch { $exists = $false }
-        if ($LASTEXITCODE -ne 0) { $exists = $false }
-
-        if ($exists) {
-          gh release upload $tag tunic.exe run-tunic.bat --clobber
-        } else {
-          gh release create $tag tunic.exe run-tunic.bat `
-            --title "Tunic $tag" `
-            --notes "Automated Windows 10/11 build with Fedora 45 drop-in ISO support."
-        }
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.inputs.release_tag || github.ref_name }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/tunic-windows/tunic.exe dist/tunic-linux/tunic-linux --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" dist/tunic-windows/tunic.exe dist/tunic-linux/tunic-linux --title "$TAG" --repo "$GITHUB_REPOSITORY" --notes "Blood rewrite build. Windows: tunic.exe (run elevated). Linux: tunic-linux (stage/status/list-space/cleanup). Run from a directory containing files/ (templates)."
+          fi

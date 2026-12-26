@@ -292,7 +292,7 @@ pub fn stage_live(opts: StageOpts, want_mib: u64, label: str, iso_size: u64) -> 
                 wim_rel = f.path.clone()
             }
         }
-        let wim_split = !wim_rel.is_empty()
+        let wim_split = stage.needs_wim_split(files)
         let loader_rel = ""
         if !opts.efi.is_empty() {
             let want = if opts.efi.starts_with("/") { opts.efi.clone() } else { "/${opts.efi}" }
@@ -893,7 +893,7 @@ pub fn install_dry(opts: InstallOpts, pre: Preflight, iso_size: u64, letter: str
                 tunic.tool.exec_planned(Planned { program: "manage-bde.exe", args: ["-protectors", "-disable", "${letter}:", "-RebootCount", "1"] }, true)?
             }
             if linux_bytes > gap0 {
-                let shrink = linux_bytes - gap0
+                let shrink = disk.shrink_needed(linux_bytes, gap0)
                 let new_size = ((pre.info.size - shrink) / disk.MIB) * disk.MIB
                 tunic.tool.exec_planned(windows.power_shell("Resize-Partition -DriveLetter ${letter} -Size ${new_size} -ErrorAction Stop"), true)?
             }
@@ -921,7 +921,7 @@ pub fn install_dry(opts: InstallOpts, pre: Preflight, iso_size: u64, letter: str
     }
     let gap_now = gap0
     if opts.mode == "dual" && linux_bytes > gap0 {
-        let shrink = linux_bytes - gap0
+        let shrink = disk.shrink_needed(linux_bytes, gap0)
         let new_size = ((pre.info.size - shrink) / disk.MIB) * disk.MIB
         tunic.tool.exec_planned(windows.power_shell("Resize-Partition -DriveLetter ${letter} -Size ${new_size} -ErrorAction Stop"), true)?
         gap_now = linux_bytes
@@ -1021,7 +1021,7 @@ pub fn install_casper_live(opts: InstallOpts, pre: Preflight, iso_size: u64, let
                 std.sys.Stdio.write_out("warning: BitLocker suspended for 1 reboot; make sure you have the recovery key\n")?
             }
             if linux_bytes > gap0 {
-                let shrink = linux_bytes - gap0
+                let shrink = disk.shrink_needed(linux_bytes, gap0)
                 let new_size = ((pre.info.size - shrink) / disk.MIB) * disk.MIB
                 if new_size < pre.info.size_min {
                     std.sys.Stdio.eprintln("tunic install: not enough shrinkable space on ${letter}:\n")
@@ -1168,8 +1168,9 @@ pub fn install_live(opts: InstallOpts, iso_size: u64, letter: str) -> u8 needs {
         let linux_bytes = linux_gb * disk.GIB
         let gap0 = windows.gap_bytes(pre.info)
         let max_bytes = disk.max_shrinkable(pre.info.size, pre.info.size_min, gap0)
-        if linux_bytes > max_bytes {
-            std.sys.Stdio.eprintln("tunic install: ${linux_gb} GB exceeds the maximum shrinkable size on ${letter}:\n")
+        let size_err = checks.size_error(linux_gb, checks.min_linux_gb(family, true, staging_gb), max_bytes / disk.GIB)
+        if !size_err.is_empty() {
+            std.sys.Stdio.eprintln("$size_err\n")
             dismount_iso(opts.iso)
             return 1
         }
@@ -1184,7 +1185,7 @@ pub fn install_live(opts: InstallOpts, iso_size: u64, letter: str) -> u8 needs {
         let cur_size = pre.info.size
         let gap_now = gap0
         if opts.mode == "dual" && linux_bytes > gap0 {
-            let shrink = linux_bytes - gap0
+            let shrink = disk.shrink_needed(linux_bytes, gap0)
             let new_size = ((cur_size - shrink) / disk.MIB) * disk.MIB
             if new_size < pre.info.size_min {
                 std.sys.Stdio.eprintln("tunic install: not enough shrinkable space on ${letter}:\n")
@@ -1583,6 +1584,28 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, tunic.tool.T
                         gui.GuiMsg.GbChanged(v) => s.linux_gb = v
                         gui.GuiMsg.ToggleAgree => s.agree = !s.agree
                         gui.GuiMsg.QuitClicked => cmds.quit()
+                        gui.GuiMsg.FindClicked => {
+                            let found = gui.discover_isos()
+                            let paths: Vec<str> = []
+                            let names = ""
+                            for e in found {
+                                if !names.is_empty() {
+                                    names.push(", ")
+                                }
+                                names.push(e.name.clone())
+                                paths.push(e.path.clone())
+                            }
+                            s.found = paths
+                            s.found_text = if names.is_empty() { "no ISOs found in ., iso/ or Downloads" } else { "found: $names" }
+                        }
+                        gui.GuiMsg.UseFirstClicked => {
+                            if s.found.len() > 0 {
+                                s.iso = s.found[0].clone()
+                                s.status = "selected: ${s.iso}"
+                            } else {
+                                s.status = "no ISO found yet; click Find ISOs first"
+                            }
+                        }
                         gui.GuiMsg.InstallClicked => {
                             if !s.agree {
                                 s.status = "error: tick the disclaimer first"
