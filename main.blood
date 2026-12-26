@@ -1573,7 +1573,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, tunic.tool.T
         let cmd = if args.len() > 0 { args[0].clone() } else { "" }
         if cmd.is_empty() {
             provide { ui.WindowHost } {
-                ui.app.run("Tunic", 560.0, 520.0, gui.GuiState {}, gui.draw, { (mut s: gui.GuiState, move msg: gui.GuiMsg, mut cmds: ui.Cmds<gui.GuiMsg>) -> () =>
+                ui.app.run("Tunic", 560.0, 640.0, gui.GuiState {}, gui.draw, { (mut s: gui.GuiState, move msg: gui.GuiMsg, mut cmds: ui.Cmds<gui.GuiMsg>) -> () =>
                     match move msg {
                         gui.GuiMsg.ModeDual => s.mode = 0
                         gui.GuiMsg.ModeFull => s.mode = 1

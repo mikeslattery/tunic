@@ -133,7 +133,9 @@ pub fn gui_install(s: GuiState) -> str needs { tunic.tool.Tool, std.sys.Fs, std.
 }
 
 pub fn draw(s: GuiState, mut v: ui.View<GuiMsg>) {
-    v.col("root", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.all(16.0) }) { mut v =>
+    let theme = ui.Theme.dark()
+    let root_style = v.style(ui.Style { bg: .Some(theme.bg), pad: ui.Insets.all(16.0) })
+    v.col("root", ui.Box { h: .Fill, gap: 10.0, style: root_style }) { mut v =>
         v.text("title", "Tunic - install Linux without USB", ui.StyleId.none())
         v.text("mode-label", "Installation type:", ui.StyleId.none())
         v.row("modes", ui.Box { gap: 8.0 }) { mut v =>
