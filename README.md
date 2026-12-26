@@ -39,6 +39,34 @@ See the [TODO](doc/TODO.md) for ideas for future versions.
 4. Tunic shrinks `C:` (if needed), creates a temporary FAT32 `TUNIC_BOOT` partition, extracts the Fedora ISO there, installs Fedora's signed UEFI Secure Boot shim + GRUB config, adds a `Tunic Fedora Installer` boot entry, and reboots into Fedora 45.
 5. After Fedora installation completes, you can run `.\tunic.ps1 uninstall` (or click **Cleanup / Uninstall**) from Windows to remove the temporary `TUNIC_BOOT` partition and Tunic boot entry.
 
+### Linux-to-Linux Distro Swapping (`tunic-swap.sh`)
+
+To hop from your current Linux distro to another distro without a USB drive (UEFI/GPT):
+
+1. Check available unallocated GPT free space (or identify an existing scratch partition):
+   ```bash
+   sudo ./tunic-swap.sh list-space
+   ```
+2. Stage any UEFI-bootable Linux ISO onto a temporary FAT32 `TUNIC_BOOT` partition and set a one-time `efibootmgr` `BootNext` entry:
+   ```bash
+   # Create a new temporary partition in free space on /dev/nvme0n1:
+   sudo ./tunic-swap.sh stage ~/Downloads/distro.iso --create-on /dev/nvme0n1
+
+   # Or reuse/format an existing partition:
+   sudo ./tunic-swap.sh stage ~/Downloads/distro.iso --partition /dev/nvme0n1p5
+
+   # Or preview actions without making changes:
+   ./tunic-swap.sh stage ~/Downloads/distro.iso --create-on /dev/nvme0n1 --dry-run
+   ```
+3. Reboot when prompted (because `BootNext` is used, cancelling the installer returns to your current distro).
+4. Inspect or clean up afterwards:
+   ```bash
+   sudo ./tunic-swap.sh status
+   sudo ./tunic-swap.sh cleanup
+   ```
+
+> **Note:** `tunic-swap.sh` does not shrink live mounted partitions. For Windows 10/11 ISOs where `sources/install.wim` exceeds FAT32's 4 GiB limit, it automatically splits `install.wim` into `install.swm` chunks using `wimlib-imagex` (install `wimlib-utils` / `wimtools` / `wimlib` if needed). Other single files > 4 GiB are rejected.
+
 ### Limitations
 
 * Tunic supports Fedora ISOs (Live and Server/Netinstall) as well as Ubuntu and Linux Mint ISOs.
